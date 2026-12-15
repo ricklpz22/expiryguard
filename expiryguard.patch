@@ -1,0 +1,1636 @@
+diff --git a/.gitignore b/.gitignore
+index 4c49bd7..d74c7aa 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1 +1,6 @@
+ .env
++.DS_Store
++Thumbs.db
++*.log
++.vscode/
++.idea/
+diff --git a/README.md b/README.md
+index 489dad8..30c22ec 100644
+--- a/README.md
++++ b/README.md
+@@ -11,12 +11,12 @@ before `extension=pdo_pgsql` and `extension=pgsql`). Check with `php -m | findst
+ ```bash
+ createdb -U postgres expiryguard_db
+ cd database
+-for f in 01_schema 02_functions 03_triggers 04_procedures 05_load_data 06_indexes 07_roles 09_app_support 10_transactions 11_permissions; do
++for f in 01_schema 02_functions 03_triggers 04_procedures 05_load_data 06_indexes 07_roles 09_app_support 10_transactions 11_permissions 13_improvements; do
+   psql -U postgres -d expiryguard_db -f $f.sql; done      # 05 loads 1,000,000+ rows (1-3 min)
+ cd ..
+ php -S localhost:8000                                       # http://localhost:8000
+ ```
+-Loaded the database before the product filters were added? Also run `psql -U postgres -d expiryguard_db -f 12_product_filters.sql` (safe to repeat).
++Loaded the database before the latest updates? Run `12_product_filters.sql` and `13_improvements.sql` (both safe to repeat).
+ 
+ Logins: `owner01` / `Owner#2026` (full access), `staff01` / `Staff#2026` (receive stock, record stock-outs, alerts),
+ `manager01` / `Manager#2026` (read-only, sees only the sections the owner grants under **Permissions**; every change is listed under **Audit**).
+diff --git a/app.py b/app.py
+deleted file mode 100644
+index 7229c79..0000000
+--- a/app.py
++++ /dev/null
+@@ -1,229 +0,0 @@
+-"""ExpiryGuard - minimal Flask front end. All data access goes through database functions/procedures."""
+-import os
+-from contextlib import closing
+-from datetime import date, timedelta
+-from functools import wraps
+-
+-import psycopg2
+-import psycopg2.extras
+-from flask import Flask, flash, g, redirect, render_template, request, session
+-
+-app = Flask(__name__)
+-app.secret_key = os.getenv("SECRET_KEY", "change-me")
+-
+-# username -> (app_users.user_id, PostgreSQL login role). Password = that role's DB password (demo-grade auth).
+-USERS = {"owner01": (1, "app_owner"), "staff01": (2, "app_staff"), "staff02": (3, "app_staff"),
+-         "manager01": (4, "app_manager")}
+-DB_PASSWORDS = {"app_owner": os.getenv("OWNER_DB_PASSWORD", "Owner#2026"),
+-                "app_staff": os.getenv("STAFF_DB_PASSWORD", "Staff#2026"),
+-                "app_manager": os.getenv("MANAGER_DB_PASSWORD", "Manager#2026")}
+-SECTIONS = ["dashboard", "products", "batches", "transactions", "reports"]
+-PAGE_SIZE = 25
+-# DB_HOSTS / DB_PORTS accept lists for failover, e.g. "localhost,localhost" and "5433,5434"
+-DB = dict(host=os.getenv("DB_HOSTS", "localhost"), port=os.getenv("DB_PORTS", "5432"),
+-          dbname=os.getenv("DB_NAME", "expiryguard_db"), target_session_attrs="read-write")
+-
+-
+-def db(sql, args=()):
+-    """Run one statement as the logged-in user's database role and return rows as dicts."""
+-    role = session["db_user"]
+-    with closing(psycopg2.connect(user=role, password=DB_PASSWORDS[role], **DB)) as conn, conn, \
+-            conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+-        cur.execute(sql, args)
+-        return cur.fetchall() if cur.description else []
+-
+-
+-def act(sql, args, done):
+-    """Call a stored procedure; flash success or the database's own error message."""
+-    try:
+-        db(sql, args)
+-        flash(done)
+-    except psycopg2.Error as e:
+-        flash(e.diag.message_primary or str(e), "error")
+-
+-
+-def my_sections():
+-    """Sections the current role may open. The manager's list comes live from the database."""
+-    if "sections" not in g:
+-        role = session.get("db_user")
+-        if role in ("app_owner", "app_staff"):
+-            g.sections = SECTIONS
+-        elif role == "app_manager":
+-            g.sections = [r["section"] for r in db("SELECT * FROM expiryguard.fn_my_sections()")]
+-        else:
+-            g.sections = []
+-    return g.sections
+-
+-
+-def access(section=None, owner=False):
+-    """Require login; optionally an owner, or a section the manager has been granted."""
+-    def decorator(f):
+-        @wraps(f)
+-        def wrapper(*args, **kwargs):
+-            if "uid" not in session:
+-                return redirect("/login")
+-            if (owner and session["db_user"] != "app_owner") or (section and section not in my_sections()):
+-                flash("You do not have access to this page. Ask the owner.", "error")
+-                return render_template("base.html"), 403
+-            return f(*args, **kwargs)
+-        return wrapper
+-    return decorator
+-
+-
+-@app.context_processor
+-def inject_role():
+-    role = session.get("db_user")
+-    return {"is_owner": role == "app_owner", "can_edit": role in ("app_owner", "app_staff"),
+-            "allowed": my_sections()}
+-
+-
+-@app.route("/login", methods=["GET", "POST"])
+-def login():
+-    if request.method == "POST":
+-        user = USERS.get(request.form["username"])
+-        if user and request.form["password"] == DB_PASSWORDS[user[1]]:
+-            session.update(uid=user[0], db_user=user[1], username=request.form["username"])
+-            return redirect("/")
+-        flash("Invalid username or password", "error")
+-    return render_template("login.html")
+-
+-
+-@app.route("/logout")
+-def logout():
+-    session.clear()
+-    return redirect("/login")
+-
+-
+-@app.route("/")
+-@access("dashboard")
+-def dashboard():
+-    return render_template("dashboard.html",
+-                           s=db("SELECT * FROM expiryguard.fn_dashboard_summary()")[0],
+-                           alerts=db("SELECT * FROM expiryguard.fn_alerts(true, 20)"))
+-
+-
+-@app.post("/alerts/<int:alert_id>/ack")
+-@access()
+-def ack_alert(alert_id):
+-    act("CALL expiryguard.sp_acknowledge_alert(%s, %s)", (alert_id, session["uid"]), "Alert acknowledged")
+-    return redirect("/")
+-
+-
+-@app.post("/refresh")
+-@access()
+-def refresh():
+-    act("CALL expiryguard.sp_refresh_risk()", (), "Risk scores refreshed")
+-    return redirect("/")
+-
+-
+-@app.route("/products")
+-@access("products")
+-def products():
+-    q, edit, item = request.args.get("q", ""), request.args.get("edit", type=int), None
+-    if edit and session["db_user"] == "app_owner":
+-        item = next(iter(db("SELECT * FROM expiryguard.fn_get_product(%s)", (edit,))), None)
+-    return render_template("products.html", q=q, item=item,
+-                           rows=db("SELECT * FROM expiryguard.fn_search_products(%s)", (q or None,)),
+-                           cats=db("SELECT * FROM expiryguard.fn_categories()"))
+-
+-
+-@app.post("/products/save")
+-@access()
+-def save_product():
+-    f, uid = request.form, session["uid"]
+-    common = (f["name"], f["category_id"], f["cost"], f["price"], f["reorder"])
+-    if f.get("id"):
+-        act("CALL expiryguard.sp_update_product(%s,%s,%s,%s,%s,%s,%s,%s)",
+-            (f["id"], *common, "active" in f, uid), "Product updated")
+-    else:
+-        act("CALL expiryguard.sp_add_product(%s,%s,%s,%s,%s,%s,%s,NULL)", (f["sku"], *common, uid), "Product added")
+-    return redirect("/products")
+-
+-
+-@app.post("/products/<int:product_id>/delete")
+-@access()
+-def delete_product(product_id):
+-    act("CALL expiryguard.sp_delete_product(%s, %s)", (product_id, session["uid"]), "Product deleted")
+-    return redirect("/products")
+-
+-
+-@app.route("/batches")
+-@access("batches")
+-def batches():
+-    days = request.args.get("days", type=int)
+-    return render_template("batches.html", days=days,
+-                           rows=db("SELECT * FROM expiryguard.fn_fefo_list(NULL, %s, 100)", (days,)),
+-                           products=db("SELECT product_id, product_name FROM expiryguard.fn_search_products()"))
+-
+-
+-@app.post("/batches/receive")
+-@access()
+-def receive_batch():
+-    f = request.form
+-    act("CALL expiryguard.sp_receive_batch(%s,%s,%s,%s,NULL)",
+-        (f["product_id"], f["qty"], f["expiry"], session["uid"]), "Batch received")
+-    return redirect("/batches")
+-
+-
+-@app.post("/batches/<int:batch_id>/out")
+-@access()
+-def stock_out(batch_id):
+-    f = request.form
+-    act("CALL expiryguard.sp_record_stock_out(%s,%s,%s,%s)",
+-        (batch_id, f["type"], f["qty"], session["uid"]), "Stock updated")
+-    return redirect("/batches")
+-
+-
+-@app.post("/batches/<int:batch_id>/delete")
+-@access()
+-def delete_batch(batch_id):
+-    act("CALL expiryguard.sp_delete_batch(%s, %s)", (batch_id, session["uid"]), "Batch deleted")
+-    return redirect("/batches")
+-
+-
+-@app.route("/transactions")
+-@access("transactions")
+-def transactions():
+-    pid, ttype = request.args.get("product", type=int), request.args.get("type") or None
+-    page = max(request.args.get("page", 1, type=int), 1)
+-    total = db("SELECT expiryguard.fn_transaction_count(%s, %s) AS n", (pid, ttype))[0]["n"]
+-    return render_template("transactions.html", page=page, total=total, pid=pid, ttype=ttype or "",
+-                           pages=max(-(-total // PAGE_SIZE), 1),
+-                           rows=db("SELECT * FROM expiryguard.fn_transactions(%s, %s, %s, %s)",
+-                                   (pid, ttype, PAGE_SIZE, (page - 1) * PAGE_SIZE)),
+-                           products=db("SELECT product_id, product_name FROM expiryguard.fn_search_products()"))
+-
+-
+-@app.route("/report")
+-@access("reports")
+-def report():
+-    start = request.args.get("start") or str(date.today() - timedelta(days=30))
+-    end = request.args.get("end") or str(date.today())
+-    return render_template("report.html", start=start, end=end,
+-                           waste=db("SELECT * FROM expiryguard.fn_waste_report(%s, %s) LIMIT 20", (start, end)),
+-                           frequent=db("SELECT * FROM expiryguard.fn_frequently_at_risk(10)"))
+-
+-
+-@app.route("/permissions")
+-@access(owner=True)
+-def permissions():
+-    return render_template("permissions.html", rows=db("SELECT * FROM expiryguard.fn_manager_permissions()"))
+-
+-
+-@app.post("/permissions/<section>/<action>")
+-@access(owner=True)
+-def change_permission(section, action):
+-    procedure = {"grant": "sp_grant_access", "revoke": "sp_revoke_access"}.get(action)
+-    if procedure:
+-        act(f"CALL expiryguard.{procedure}(%s, %s)", (section, session["uid"]), f"Access to '{section}': {action} done")
+-    return redirect("/permissions")
+-
+-
+-@app.route("/audit")
+-@access(owner=True)
+-def audit():
+-    return render_template("audit.html", rows=db("SELECT * FROM expiryguard.fn_access_audit(100)"))
+-
+-
+-if __name__ == "__main__":
+-    app.run(debug=True)
+diff --git a/assets/app.js b/assets/app.js
+index 1e7ad1a..e2199ac 100644
+--- a/assets/app.js
++++ b/assets/app.js
+@@ -1,4 +1,4 @@
+-// ExpiryGuard: confirm destructive actions, auto-apply filters, fade out success messages.
++// ExpiryGuard: confirm destructive actions, auto-apply filters, fade out success messages, password toggle, expiry modal.
+ document.addEventListener('submit', (e) => {
+   const message = e.target.dataset.confirm;
+   if (message && !confirm(message)) e.preventDefault();
+@@ -7,3 +7,24 @@ document.querySelectorAll('select[data-autosubmit]').forEach((select) =>
+   select.addEventListener('change', () => select.form.submit()));
+ setTimeout(() => document.querySelectorAll('.alert-success').forEach((alert) =>
+   bootstrap.Alert.getOrCreateInstance(alert).close()), 4000);
++
++document.querySelectorAll('[data-toggle-password]').forEach((btn) => {
++  btn.addEventListener('click', () => {
++    const input = document.getElementById(btn.dataset.togglePassword);
++    if (!input) return;
++    const show = input.type === 'password';
++    input.type = show ? 'text' : 'password';
++    btn.textContent = show ? 'Hide' : 'Show';
++  });
++});
++
++const expiryModal = document.getElementById('expiryModal');
++if (expiryModal) {
++  expiryModal.addEventListener('show.bs.modal', (e) => {
++    const btn = e.relatedTarget;
++    if (!btn) return;
++    document.getElementById('expiryModalBatchId').value = btn.dataset.batchId || '';
++    document.getElementById('expiryModalBatchLabel').textContent = '#' + (btn.dataset.batchId || '') + ' (' + (btn.dataset.productName || '') + ')';
++    document.getElementById('expiryModalDate').value = btn.dataset.expiry || '';
++  });
++}
+diff --git a/assets/style.css b/assets/style.css
+index e3b4d2a..6569c5c 100644
+--- a/assets/style.css
++++ b/assets/style.css
+@@ -48,4 +48,4 @@ a                         { color: var(--eg-green); }
+ 
+ /* Layout */
+ .table th, .table td      { white-space: nowrap; }
+-.table td:nth-child(2)    { white-space: normal; }
++.table td.wrap            { white-space: normal; }
+diff --git a/audit.php b/audit.php
+index 240a92b..c5e3ebe 100644
+--- a/audit.php
++++ b/audit.php
+@@ -2,13 +2,22 @@
+ require __DIR__ . '/includes/db.php';
+ access(null, true);
+ 
+-$rows = db('SELECT * FROM expiryguard.fn_access_audit(100)');
++$allRows = db('SELECT * FROM expiryguard.fn_access_audit(100)');
++$aPages = max((int) ceil(count($allRows) / PAGE_SIZE), 1);
++$aPage = min(max((int) ($_GET['apage'] ?? 1), 1), $aPages);
++$rows = array_slice($allRows, ($aPage - 1) * PAGE_SIZE, PAGE_SIZE);
++
++$allTrail = db('SELECT * FROM expiryguard.fn_audit_trail(100)');
++$tPages = max((int) ceil(count($allTrail) / PAGE_SIZE), 1);
++$tPage = min(max((int) ($_GET['tpage'] ?? 1), 1), $tPages);
++$trail = array_slice($allTrail, ($tPage - 1) * PAGE_SIZE, PAGE_SIZE);
+ require __DIR__ . '/includes/header.php';
+ ?>
+ <h1>Access audit</h1>
+ <p>Every access the owner gave to, or took from, the manager. Recorded automatically by a database trigger.</p>
+ <div class="table-responsive bg-white border rounded mb-4"><table class="table table-hover align-middle mb-0">
+-  <tr><th>When</th><th>Action</th><th>Section</th><th>Manager</th><th>Changed by (owner)</th></tr>
++  <thead><tr><th>When</th><th>Action</th><th>Section</th><th>Manager</th><th>Changed by (owner)</th></tr></thead>
++  <tbody>
+   <?php foreach ($rows as $a): ?>
+   <tr>
+     <td><?= h(substr($a['logged_at'], 0, 19)) ?></td>
+@@ -16,5 +25,24 @@ require __DIR__ . '/includes/header.php';
+     <td><?= h($a['section']) ?></td><td><?= h($a['manager'] ?: '-') ?></td><td><?= h($a['owner'] ?: '-') ?></td>
+   </tr>
+   <?php endforeach; if (!$rows): ?><tr><td colspan="5">No access changes yet.</td></tr><?php endif; ?>
++  </tbody>
++</table></div>
++<?= render_pager($aPage, $aPages, 'tpage=' . $tPage, 'apage') ?>
++<h2>Data audit trail (products &amp; batches)</h2>
++<p>Recent inserts, updates, and deletes recorded automatically by database triggers.</p>
++<div class="table-responsive bg-white border rounded mb-4"><table class="table table-hover align-middle mb-0">
++  <thead><tr><th>When</th><th>Table</th><th>Operation</th><th>Record ID</th><th>Changed by</th></tr></thead>
++  <tbody>
++  <?php foreach ($trail as $t): ?>
++  <tr>
++    <td><?= h(substr($t['changed_at'], 0, 19)) ?></td>
++    <td><?= h($t['table_name']) ?></td>
++    <td><span class="badge <?= badge($t['operation'] === 'DELETE' ? 'HIGH' : ($t['operation'] === 'INSERT' ? 'LOW' : 'MODERATE')) ?>"><?= h($t['operation']) ?></span></td>
++    <td><?= h($t['record_id']) ?></td>
++    <td><?= h($t['changed_by'] ?: '-') ?></td>
++  </tr>
++  <?php endforeach; if (!$trail): ?><tr><td colspan="5">No data changes recorded yet.</td></tr><?php endif; ?>
++  </tbody>
+ </table></div>
++<?= render_pager($tPage, $tPages, 'apage=' . $aPage, 'tpage') ?>
+ <?php require __DIR__ . '/includes/footer.php'; ?>
+diff --git a/batches.php b/batches.php
+index 28398b1..393e9f8 100644
+--- a/batches.php
++++ b/batches.php
+@@ -3,53 +3,137 @@ require __DIR__ . '/includes/db.php';
+ access('batches');
+ 
+ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
++    verify_csrf();
+     $f = $_POST;
+     $uid = $_SESSION['uid'];
+     if (isset($f['receive'])) {
+         act('CALL expiryguard.sp_receive_batch(?,?,?,?,NULL)', [$f['product_id'], $f['qty'], $f['expiry'], $uid], 'Batch received');
+     } elseif (isset($f['out'])) {
+         act('CALL expiryguard.sp_record_stock_out(?,?,?,?)', [$f['out'], $f['type'], $f['qty'], $uid], 'Stock updated');
++    } elseif (isset($f['update_expiry'])) {
++        act('CALL expiryguard.sp_update_batch_expiry(?,?,?)', [$f['update_expiry'], $f['new_expiry'], $uid], 'Batch expiry updated');
+     } elseif (isset($f['delete'])) {
+         act('CALL expiryguard.sp_delete_batch(?, ?)', [$f['delete'], $uid], 'Batch deleted');
+     }
+-    redirect('/batches.php');
++    $params = array_filter(['product' => $_GET['product'] ?? '', 'days' => $_GET['days'] ?? ''], fn($v) => $v !== '');
++    redirect('/batches.php' . ($params ? '?' . http_build_query($params) : ''));
+ }
++$pid = ($_GET['product'] ?? '') !== '' ? (int) $_GET['product'] : null;
+ $days = ($_GET['days'] ?? '') !== '' ? (int) $_GET['days'] : null;
+-$rows = db('SELECT * FROM expiryguard.fn_fefo_list(NULL, ?, 100)', [$days]);
+-$products = db('SELECT product_id, product_name FROM expiryguard.fn_search_products()');
++$page = max((int) ($_GET['page'] ?? 1), 1);
++try {
++    $total = (int) db('SELECT expiryguard.fn_fefo_count(?, ?) AS n', [$pid, $days])[0]['n'];
++    $pages = max((int) ceil($total / PAGE_SIZE), 1);
++    $page = min($page, $pages);
++    $rows = db('SELECT * FROM expiryguard.fn_fefo_list(?, ?, ?, ?)', [$pid, $days, PAGE_SIZE, ($page - 1) * PAGE_SIZE]);
++} catch (PDOException $e) {
++    if ($e->getCode() !== '42883') throw $e;
++    $all = db('SELECT * FROM expiryguard.fn_fefo_list(?, ?, 100)', [$pid, $days]);
++    $total = count($all);
++    $pages = max((int) ceil($total / PAGE_SIZE), 1);
++    $page = min($page, $pages);
++    $rows = array_slice($all, ($page - 1) * PAGE_SIZE, PAGE_SIZE);
++}
++$qs = http_build_query(array_filter(['product' => $pid, 'days' => $days], fn($v) => $v !== null));
++$products = product_options();
+ require __DIR__ . '/includes/header.php';
+ ?>
+-<h1>Batches (FEFO)</h1>
++<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
++  <h1 class="mb-0">Batches (FEFO)</h1>
++  <?php if (can_edit()): ?>
++    <button class="btn btn-green" type="button" data-bs-toggle="collapse" data-bs-target="#receiveForm" aria-expanded="false">+ Receive stock</button>
++  <?php endif; ?>
++</div>
+ <?php if (can_edit()): ?>
+-<form method="post" class="card card-body d-flex flex-row flex-wrap gap-2 align-items-center mb-3">
+-  <h2>Receive stock</h2>
+-  <select class="form-select w-auto" name="product_id"><?php foreach ($products as $p): ?><option value="<?= h($p['product_id']) ?>"><?= h($p['product_name']) ?></option><?php endforeach; ?></select>
+-  <input class="form-control w-auto" name="qty" type="number" min="1" placeholder="Quantity" required>
+-  <input class="form-control w-auto" name="expiry" type="date" required>
+-  <button class="btn btn-green" name="receive" value="1">Add batch</button>
+-</form>
++<div class="collapse mb-3" id="receiveForm">
++  <form method="post" class="card card-body">
++    <?= csrf_field() ?>
++    <h2 class="mb-3">Receive stock</h2>
++    <div class="row g-2 align-items-end">
++      <div class="col-12 col-md-5">
++        <label class="form-label small mb-1" for="batchProduct">Product</label>
++        <select class="form-select" id="batchProduct" name="product_id"><?php foreach ($products as $p): ?><option value="<?= h($p['product_id']) ?>"><?= h($p['product_name']) ?></option><?php endforeach; ?></select>
++      </div>
++      <div class="col-6 col-md-2">
++        <label class="form-label small mb-1" for="batchQty">Quantity</label>
++        <input class="form-control" id="batchQty" name="qty" type="number" min="1" placeholder="100" required>
++      </div>
++      <div class="col-6 col-md-3">
++        <label class="form-label small mb-1" for="batchExpiry">Expiry date</label>
++        <input class="form-control" id="batchExpiry" name="expiry" type="date" required>
++      </div>
++      <div class="col-12 col-md-2">
++        <button class="btn btn-green w-100" name="receive" value="1">Add batch</button>
++      </div>
++    </div>
++  </form>
++</div>
+ <?php endif; ?>
+-<form class="d-flex flex-wrap gap-2 align-items-center mb-3">
+-  <label>Expiring within <input class="form-control w-auto" name="days" type="number" min="0" value="<?= h($days) ?>" placeholder="all"> days</label>
++<form class="d-flex flex-wrap gap-2 align-items-center mb-2">
++  <select class="form-select w-auto" name="product" data-autosubmit>
++    <option value="">All products</option>
++    <?php foreach ($products as $p): ?><option value="<?= h($p['product_id']) ?>" <?= $p['product_id'] == $pid ? 'selected' : '' ?>><?= h($p['product_name']) ?></option><?php endforeach; ?>
++  </select>
++  <label class="d-flex align-items-center gap-2">Expiring within <input class="form-control w-auto" style="max-width:5.5rem" name="days" type="number" min="0" value="<?= h($days) ?>" placeholder="all"> days</label>
+   <button class="btn btn-green">Filter</button>
++  <a href="/batches.php" class="btn btn-outline-secondary">Reset</a>
++  <span class="small text-muted"><?= number_format($total) ?> batches</span>
+ </form>
++<div class="d-flex flex-wrap gap-1 mb-3">
++  <?php $pq = $pid !== null ? 'product=' . $pid . '&' : ''; ?>
++  <?php foreach (['' => 'All', '0' => 'Expired', '3' => '&le; 3d', '7' => '&le; 7d', '30' => '&le; 30d'] as $dVal => $dLabel):
++    $active = ($dVal === '' && $days === null) || ($dVal !== '' && $days === (int) $dVal);
++    $href = '/batches.php' . ($dVal !== '' ? '?' . $pq . 'days=' . $dVal : ($pid !== null ? '?product=' . $pid : '')); ?>
++    <a href="<?= $href ?>" class="btn btn-sm <?= $active ? 'btn-green' : 'btn-outline-secondary' ?>"><?= $dLabel ?></a>
++  <?php endforeach; ?>
++</div>
+ <div class="table-responsive bg-white border rounded mb-4"><table class="table table-hover align-middle mb-0">
+-  <tr><th>#</th><th>Product</th><th>Qty</th><th>Expiry</th><th>Days left</th><th>Risk</th><?php if (can_edit()): ?><th>Record stock out</th><?php endif; ?><?php if (is_owner()): ?><th></th><?php endif; ?></tr>
++  <thead><tr><th>#</th><th>Product</th><th>Qty</th><th>Expiry</th><th>Days left</th><th>Risk</th><?php if (can_edit()): ?><th>Record stock out</th><?php endif; ?><?php if (is_owner()): ?><th>Actions</th><?php endif; ?></tr></thead>
++  <tbody>
+   <?php foreach ($rows as $b): ?>
+   <tr>
+-    <td><?= h($b['batch_id']) ?></td><td><?= h($b['product_name']) ?></td><td><?= h($b['qty_on_hand']) ?></td>
++    <td><?= h($b['batch_id']) ?></td><td class="wrap"><?= h($b['product_name']) ?></td><td><?= h($b['qty_on_hand']) ?></td>
+     <td><?= h($b['expiry_date']) ?></td><td><?= h($b['days_left']) ?></td>
+-    <td><span class="badge <?= badge(h($b['risk_level'])) ?>"><?= h($b['risk_level']) ?> <?= h($b['risk_score']) ?></span></td>
++    <td><span class="badge <?= badge($b['risk_level']) ?>"><?= h($b['risk_level']) ?> <?= h($b['risk_score']) ?></span></td>
+     <?php if (can_edit()): ?>
+     <td><form method="post" class="d-flex gap-2">
++      <?= csrf_field() ?>
+       <select class="form-select w-auto" name="type"><option>SOLD</option><option>MARKDOWN</option><option>DISPOSAL</option></select>
+       <input class="form-control w-auto" style="max-width:6rem" name="qty" type="number" min="1" value="1"><button class="btn btn-green btn-sm" name="out" value="<?= h($b['batch_id']) ?>">Save</button>
+     </form></td>
+     <?php endif; ?>
+     <?php if (is_owner()): ?>
+-    <td><form method="post" data-confirm="Delete this batch?"><button class="btn btn-danger btn-sm" name="delete" value="<?= h($b['batch_id']) ?>">Delete</button></form></td>
++    <td><div class="d-flex gap-2 align-items-center">
++      <button type="button" class="btn btn-gold btn-sm" data-bs-toggle="modal" data-bs-target="#expiryModal"
++              data-batch-id="<?= h($b['batch_id']) ?>" data-product-name="<?= h($b['product_name']) ?>" data-expiry="<?= h($b['expiry_date']) ?>">Expiry</button>
++      <form method="post" data-confirm="Delete this batch?"><?= csrf_field() ?><button class="btn btn-danger btn-sm" name="delete" value="<?= h($b['batch_id']) ?>">Delete</button></form>
++    </div></td>
+     <?php endif; ?>
+   </tr>
+-  <?php endforeach; ?>
++  <?php endforeach; if (!$rows): ?><tr><td colspan="<?= 6 + (can_edit() ? 1 : 0) + (is_owner() ? 1 : 0) ?>">No batches match your filters.</td></tr><?php endif; ?>
++  </tbody>
+ </table></div>
++<?= render_pager($page, $pages, $qs) ?>
++<?php if (is_owner()): ?>
++<div class="modal fade" id="expiryModal" tabindex="-1" aria-hidden="true">
++  <div class="modal-dialog modal-sm modal-dialog-centered">
++    <form method="post" class="modal-content">
++      <?= csrf_field() ?>
++      <div class="modal-header">
++        <h2 class="modal-title fs-5">Update expiry <span id="expiryModalBatchLabel" class="small text-muted"></span></h2>
++        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
++      </div>
++      <div class="modal-body">
++        <input type="hidden" name="update_expiry" id="expiryModalBatchId">
++        <label class="form-label small mb-1" for="expiryModalDate">New expiry date</label>
++        <input class="form-control" id="expiryModalDate" name="new_expiry" type="date" required>
++      </div>
++      <div class="modal-footer">
++        <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">Cancel</button>
++        <button class="btn btn-green btn-sm">Save</button>
++      </div>
++    </form>
++  </div>
++</div>
++<?php endif; ?>
+ <?php require __DIR__ . '/includes/footer.php'; ?>
+diff --git a/database/02_functions.sql b/database/02_functions.sql
+index c5a5769..625cb64 100644
+--- a/database/02_functions.sql
++++ b/database/02_functions.sql
+@@ -49,7 +49,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
+            (CASE MAX(CASE b.risk_level WHEN 'HIGH' THEN 3 WHEN 'MODERATE' THEN 2 ELSE 1 END) FILTER (WHERE b.qty_on_hand > 0)
+               WHEN 3 THEN 'HIGH' WHEN 2 THEN 'MODERATE' WHEN 1 THEN 'LOW' ELSE 'NONE' END)::text AS highest_risk
+     FROM products p JOIN categories c ON c.category_id = p.category_id
+-    LEFT JOIN stock_batches b ON b.product_id = p.product_id
++    LEFT JOIN stock_batches b ON b.product_id = p.product_id AND b.qty_on_hand > 0
+     WHERE p.is_active AND (p_term IS NULL OR p.product_name ILIKE '%'||p_term||'%' OR p.sku ILIKE p_term||'%')
+       AND (p_category_id IS NULL OR p.category_id = p_category_id)
+     GROUP BY p.product_id, c.category_name) x
+@@ -57,7 +57,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
+   ORDER BY x.product_name $$;
+ 
+ -- FEFO list: nearest-expiry first. Optional product filter / "expiring within N days"
+-CREATE FUNCTION fn_fefo_list(p_product_id int DEFAULT NULL, p_within_days int DEFAULT NULL, p_limit int DEFAULT 50)
++CREATE FUNCTION fn_fefo_list(p_product_id int DEFAULT NULL, p_within_days int DEFAULT NULL, p_limit int DEFAULT 50, p_offset int DEFAULT 0)
+ RETURNS TABLE(batch_id int, product_id int, product_name text, qty_on_hand int, expiry_date date,
+               days_left int, risk_score int, risk_level text, status text)
+ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
+@@ -67,7 +67,16 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
+   WHERE b.qty_on_hand > 0 AND b.status <> 'DEPLETED'
+     AND (p_product_id IS NULL OR b.product_id = p_product_id)
+     AND (p_within_days IS NULL OR b.expiry_date <= current_date + p_within_days)
+-  ORDER BY b.expiry_date, b.batch_id LIMIT p_limit $$;
++  ORDER BY b.expiry_date, b.batch_id LIMIT p_limit OFFSET p_offset $$;
++
++CREATE FUNCTION fn_fefo_count(p_product_id int DEFAULT NULL, p_within_days int DEFAULT NULL)
++RETURNS bigint
++LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
++  SELECT count(*)
++  FROM stock_batches b
++  WHERE b.qty_on_hand > 0 AND b.status <> 'DEPLETED'
++    AND (p_product_id IS NULL OR b.product_id = p_product_id)
++    AND (p_within_days IS NULL OR b.expiry_date <= current_date + p_within_days) $$;
+ 
+ CREATE FUNCTION fn_dashboard_summary()
+ RETURNS TABLE(total_products bigint, active_batches bigint, high_risk bigint, moderate_risk bigint,
+diff --git a/database/03_triggers.sql b/database/03_triggers.sql
+index 497cb47..fcd973d 100644
+--- a/database/03_triggers.sql
++++ b/database/03_triggers.sql
+@@ -30,6 +30,9 @@ BEGIN
+   IF v.qty_on_hand > 0 THEN
+     SELECT * INTO r FROM fn_calc_risk(v.expiry_date, fn_cover_days(v.product_id));
+     UPDATE stock_batches SET risk_score = r.risk_score, risk_level = r.risk_level WHERE batch_id = v.batch_id;
++  ELSE
++    UPDATE expiry_alerts SET acknowledged = true, acknowledged_by = NEW.performed_by
++    WHERE batch_id = v.batch_id AND NOT acknowledged;
+   END IF;
+   RETURN NULL;
+ END $$;
+diff --git a/database/06_indexes.sql b/database/06_indexes.sql
+index 884e18f..a1f1a83 100644
+--- a/database/06_indexes.sql
++++ b/database/06_indexes.sql
+@@ -8,14 +8,21 @@ EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM inventory_transactions WHERE batch_id =
+ EXPLAIN (ANALYZE, BUFFERS) SELECT batch_id, expiry_date FROM stock_batches
+  WHERE qty_on_hand > 0 AND status <> 'DEPLETED' ORDER BY expiry_date LIMIT 50;
+ 
+-CREATE INDEX idx_txn_product_date ON inventory_transactions (product_id, txn_date DESC);  -- sales-rate lookups
+-CREATE INDEX idx_txn_batch        ON inventory_transactions (batch_id);                   -- FK + batch history
+-CREATE INDEX idx_txn_date_type    ON inventory_transactions (txn_date, txn_type);         -- waste reports
+-CREATE INDEX idx_batches_product  ON stock_batches (product_id);                          -- FK
+-CREATE INDEX idx_batches_fefo     ON stock_batches (expiry_date) WHERE qty_on_hand > 0;   -- FEFO list
+-CREATE INDEX idx_batches_risk     ON stock_batches (risk_level)  WHERE qty_on_hand > 0;   -- risk filters
+-CREATE INDEX idx_alerts_open      ON expiry_alerts (alert_id)    WHERE NOT acknowledged;  -- open alerts
+-ANALYZE stock_batches; ANALYZE inventory_transactions; ANALYZE expiry_alerts;
++RESET ROLE;
++CREATE EXTENSION IF NOT EXISTS pg_trgm;
++SET ROLE eg_dbo;
++
++CREATE INDEX IF NOT EXISTS idx_txn_product_date   ON inventory_transactions (product_id, txn_date DESC);  -- sales-rate lookups
++CREATE INDEX IF NOT EXISTS idx_txn_batch          ON inventory_transactions (batch_id);                   -- FK + batch history
++CREATE INDEX IF NOT EXISTS idx_txn_date_type      ON inventory_transactions (txn_date, txn_type);         -- waste reports
++CREATE INDEX IF NOT EXISTS idx_batches_product    ON stock_batches (product_id);                          -- FK
++CREATE INDEX IF NOT EXISTS idx_batches_fefo       ON stock_batches (expiry_date) WHERE qty_on_hand > 0;   -- FEFO list
++CREATE INDEX IF NOT EXISTS idx_batches_risk       ON stock_batches (risk_level)  WHERE qty_on_hand > 0;   -- risk filters
++CREATE INDEX IF NOT EXISTS idx_alerts_open        ON expiry_alerts (alert_id)    WHERE NOT acknowledged;  -- open alerts
++CREATE INDEX IF NOT EXISTS idx_products_name_trgm ON products USING GIN (product_name gin_trgm_ops);     -- ILIKE '%...%' search
++CREATE INDEX IF NOT EXISTS idx_products_sku_trgm  ON products USING GIN (sku gin_trgm_ops);              -- SKU trigram search
++CREATE INDEX IF NOT EXISTS idx_audit_table_time   ON audit_log (table_name, changed_at DESC);             -- audit trail filter
++ANALYZE products; ANALYZE stock_batches; ANALYZE inventory_transactions; ANALYZE expiry_alerts; ANALYZE audit_log;
+ 
+ -- AFTER: expect Index/Bitmap scans and much lower execution time
+ EXPLAIN (ANALYZE, BUFFERS) SELECT SUM(quantity) FROM inventory_transactions
+diff --git a/database/07_roles.sql b/database/07_roles.sql
+index 68fd3d1..68ac39a 100644
+--- a/database/07_roles.sql
++++ b/database/07_roles.sql
+@@ -10,8 +10,9 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA expiryguard FROM PUBLIC, eg_viewer, eg_sta
+ REVOKE ALL ON ALL ROUTINES  IN SCHEMA expiryguard FROM PUBLIC;       -- functions default to PUBLIC execute!
+ GRANT USAGE ON SCHEMA expiryguard TO eg_viewer, eg_staff, eg_admin;
+ 
+-GRANT EXECUTE ON ROUTINE expiryguard.fn_dashboard_summary, expiryguard.fn_fefo_list, expiryguard.fn_alerts,
+-  expiryguard.fn_search_products, expiryguard.fn_frequently_at_risk, expiryguard.fn_waste_report TO eg_viewer;
++GRANT EXECUTE ON ROUTINE expiryguard.fn_dashboard_summary, expiryguard.fn_fefo_list, expiryguard.fn_fefo_count,
++  expiryguard.fn_alerts, expiryguard.fn_search_products, expiryguard.fn_frequently_at_risk,
++  expiryguard.fn_waste_report TO eg_viewer;
+ GRANT EXECUTE ON ROUTINE expiryguard.sp_receive_batch, expiryguard.sp_record_stock_out,
+   expiryguard.sp_acknowledge_alert TO eg_staff;
+ GRANT EXECUTE ON ROUTINE expiryguard.sp_add_product, expiryguard.sp_update_product, expiryguard.sp_delete_product,
+diff --git a/database/13_improvements.sql b/database/13_improvements.sql
+new file mode 100644
+index 0000000..c034b50
+--- /dev/null
++++ b/database/13_improvements.sql
+@@ -0,0 +1,105 @@
++-- Incremental improvements (safe to run more than once). Run as superuser after 11_permissions.sql.
++SET ROLE eg_dbo;
++SET search_path = expiryguard, public;
++
++-- 1. Lightweight product list for dropdowns (avoids aggregating 20,000+ stock_batches)
++CREATE OR REPLACE FUNCTION fn_product_options()
++RETURNS TABLE(product_id int, product_name text)
++LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
++  SELECT p.product_id, p.product_name::text
++  FROM products p
++  WHERE p.is_active
++  ORDER BY p.product_name $$;
++
++-- 2. Optimized fn_search_products: filter qty_on_hand > 0 in the JOIN to skip depleted batches
++CREATE OR REPLACE FUNCTION fn_search_products(p_term text DEFAULT NULL, p_category_id int DEFAULT NULL, p_risk text DEFAULT NULL)
++RETURNS TABLE(product_id int, sku text, product_name text, category_name text, unit_price numeric,
++              total_on_hand bigint, nearest_expiry date, highest_risk text)
++LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
++  SELECT x.* FROM (
++    SELECT p.product_id, p.sku::text AS sku, p.product_name::text AS product_name, c.category_name::text AS category_name,
++           p.unit_price, COALESCE(SUM(b.qty_on_hand),0)::bigint AS total_on_hand,
++           MIN(b.expiry_date) FILTER (WHERE b.qty_on_hand > 0) AS nearest_expiry,
++           (CASE MAX(CASE b.risk_level WHEN 'HIGH' THEN 3 WHEN 'MODERATE' THEN 2 ELSE 1 END) FILTER (WHERE b.qty_on_hand > 0)
++              WHEN 3 THEN 'HIGH' WHEN 2 THEN 'MODERATE' WHEN 1 THEN 'LOW' ELSE 'NONE' END)::text AS highest_risk
++    FROM products p JOIN categories c ON c.category_id = p.category_id
++    LEFT JOIN stock_batches b ON b.product_id = p.product_id AND b.qty_on_hand > 0
++    WHERE p.is_active AND (p_term IS NULL OR p.product_name ILIKE '%'||p_term||'%' OR p.sku ILIKE p_term||'%')
++      AND (p_category_id IS NULL OR p.category_id = p_category_id)
++    GROUP BY p.product_id, c.category_name) x
++  WHERE p_risk IS NULL OR x.highest_risk = upper(p_risk)
++  ORDER BY x.product_name $$;
++
++-- 3. Auto-acknowledge open expiry alerts when a batch is depleted to 0 units
++CREATE OR REPLACE FUNCTION trg_fn_apply_txn() RETURNS trigger LANGUAGE plpgsql SET search_path = expiryguard, public AS $$
++DECLARE v stock_batches%ROWTYPE; r record;
++BEGIN
++  IF NEW.txn_type = 'STOCK_IN' THEN RETURN NULL; END IF;
++  UPDATE stock_batches SET qty_on_hand = qty_on_hand - NEW.quantity,
++         status = CASE WHEN qty_on_hand - NEW.quantity = 0 THEN 'DEPLETED' ELSE status END
++  WHERE batch_id = NEW.batch_id RETURNING * INTO v;
++  IF v.qty_on_hand > 0 THEN
++    SELECT * INTO r FROM fn_calc_risk(v.expiry_date, fn_cover_days(v.product_id));
++    UPDATE stock_batches SET risk_score = r.risk_score, risk_level = r.risk_level WHERE batch_id = v.batch_id;
++  ELSE
++    UPDATE expiry_alerts SET acknowledged = true, acknowledged_by = NEW.performed_by
++    WHERE batch_id = v.batch_id AND NOT acknowledged;
++  END IF;
++  RETURN NULL;
++END $$;
++
++-- 4. Permissions for fn_product_options and manager section mapping
++REVOKE ALL ON ROUTINE fn_product_options FROM PUBLIC;
++GRANT EXECUTE ON ROUTINE fn_product_options TO eg_viewer;
++
++UPDATE access_sections
++SET routines = ARRAY['fn_fefo_list', 'fn_search_products', 'fn_product_options']
++WHERE section = 'batches' AND NOT ('fn_product_options' = ANY(routines));
++
++UPDATE access_sections
++SET routines = ARRAY['fn_transactions', 'fn_transaction_count', 'fn_search_products', 'fn_product_options']
++WHERE section = 'transactions' AND NOT ('fn_product_options' = ANY(routines));
++
++SELECT _sync_manager_grants();
++
++-- 5. Trigram search & audit trail indexes (matching VeriScholar's pg_trgm + audit indexing)
++RESET ROLE;
++CREATE EXTENSION IF NOT EXISTS pg_trgm;
++SET ROLE eg_dbo;
++CREATE INDEX IF NOT EXISTS idx_products_name_trgm ON products USING GIN (product_name gin_trgm_ops);
++CREATE INDEX IF NOT EXISTS idx_products_sku_trgm  ON products USING GIN (sku gin_trgm_ops);
++CREATE INDEX IF NOT EXISTS idx_audit_table_time   ON audit_log (table_name, changed_at DESC);
++ANALYZE products; ANALYZE audit_log;
++
++-- 6. Paginated FEFO batch list (adds p_offset + fn_fefo_count)
++DROP FUNCTION IF EXISTS fn_fefo_list(int, int, int);
++DROP FUNCTION IF EXISTS fn_fefo_list(int, int, int, int);
++CREATE FUNCTION fn_fefo_list(p_product_id int DEFAULT NULL, p_within_days int DEFAULT NULL, p_limit int DEFAULT 50, p_offset int DEFAULT 0)
++RETURNS TABLE(batch_id int, product_id int, product_name text, qty_on_hand int, expiry_date date,
++              days_left int, risk_score int, risk_level text, status text)
++LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
++  SELECT b.batch_id, b.product_id, p.product_name::text, b.qty_on_hand, b.expiry_date,
++         (b.expiry_date - current_date)::int, b.risk_score, b.risk_level::text, b.status::text
++  FROM stock_batches b JOIN products p ON p.product_id = b.product_id
++  WHERE b.qty_on_hand > 0 AND b.status <> 'DEPLETED'
++    AND (p_product_id IS NULL OR b.product_id = p_product_id)
++    AND (p_within_days IS NULL OR b.expiry_date <= current_date + p_within_days)
++  ORDER BY b.expiry_date, b.batch_id LIMIT p_limit OFFSET p_offset $$;
++
++CREATE OR REPLACE FUNCTION fn_fefo_count(p_product_id int DEFAULT NULL, p_within_days int DEFAULT NULL)
++RETURNS bigint
++LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
++  SELECT count(*)
++  FROM stock_batches b
++  WHERE b.qty_on_hand > 0 AND b.status <> 'DEPLETED'
++    AND (p_product_id IS NULL OR b.product_id = p_product_id)
++    AND (p_within_days IS NULL OR b.expiry_date <= current_date + p_within_days) $$;
++
++REVOKE ALL ON ROUTINE fn_fefo_list, fn_fefo_count FROM PUBLIC;
++GRANT EXECUTE ON ROUTINE fn_fefo_list, fn_fefo_count TO eg_viewer;
++
++UPDATE access_sections
++SET routines = ARRAY['fn_fefo_list', 'fn_fefo_count', 'fn_search_products', 'fn_product_options']
++WHERE section = 'batches';
++
++SELECT _sync_manager_grants();
+diff --git a/database/README.md b/database/README.md
+index 4f12d3a..0804fe9 100644
+--- a/database/README.md
++++ b/database/README.md
+@@ -4,7 +4,7 @@ createdb -U postgres expiryguard_db
+ for f in 01_schema 02_functions 03_triggers 04_procedures 05_load_data 06_indexes 07_roles; do
+   psql -U postgres -d expiryguard_db -f $f.sql; done      # then 08_demo_tests.sql
+ ```
+-Data load takes ~1–3 min. Logins: app_owner / app_staff / app_viewer (change passwords!).
++Data load takes ~1–3 min. Logins: `app_owner` / `app_staff` / `app_manager` (change passwords!).
+ 
+ ## High Availability (Docker, streaming replication)
+ ```bash
+@@ -22,5 +22,5 @@ docker run -d --name pg-standby --network pgnet -p 5434:5432 -v standby_data:/va
+ standby → `SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn();`
+ **Prove sync:** CALL a procedure on 5433, SELECT it on 5434. Writes on the standby fail (read-only).
+ **Failover:** `docker stop pg-primary` → `docker exec pg-standby psql -U postgres -c "SELECT pg_promote();"`
+-**App reconnect:** use `host=localhost:5433,localhost:5434 target_session_attrs=read-write` (PHP PDO / libpq) – the app
++**App reconnect:** use `DB_HOSTS=localhost,localhost` and `DB_PORTS=5433,5434` (PHP PDO `host=localhost,localhost;port=5433,5434;target_session_attrs=read-write`) – the app
+ automatically connects to whichever server is the writable primary. Roles and data replicate, so logins still work.
+diff --git a/includes/db.php b/includes/db.php
+index 015e886..5216f20 100644
+--- a/includes/db.php
++++ b/includes/db.php
+@@ -1,6 +1,14 @@
+ <?php
+ /** ExpiryGuard shared helpers. All data access goes through database functions and procedures. */
+-session_start();
++if (session_status() === PHP_SESSION_NONE) {
++    ini_set('session.use_strict_mode', '1');
++    session_set_cookie_params([
++        'httponly' => true,
++        'samesite' => 'Lax',
++        'secure' => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off',
++    ]);
++    session_start();
++}
+ 
+ // username => [app_users.user_id, PostgreSQL login role]. Password = that role's DB password (demo-grade auth).
+ const USERS = ['owner01' => [1, 'app_owner'], 'staff01' => [2, 'app_staff'],
+@@ -10,41 +18,81 @@ const SECTIONS = ['dashboard' => '/index.php', 'products' => '/products.php', 'b
+ const PAGE_SIZE = 25;
+ 
+ set_exception_handler(function (Throwable $e) {
+-    http_response_code(503);
+-    exit('<p style="font:16px system-ui;padding:2rem">No writable database server available. Please try again in a moment.</p>');
++    $isDbConn = $e instanceof PDOException && (
++        empty($e->errorInfo[2]) ||
++        str_starts_with((string) $e->getCode(), '08')
++    );
++    if ($isDbConn) {
++        http_response_code(503);
++        exit('<p style="font:16px system-ui;padding:2rem">No writable database server available. Please try again in a moment.</p>');
++    }
++    error_log((string) $e);
++    http_response_code(500);
++    exit('<p style="font:16px system-ui;padding:2rem">An unexpected application error occurred. Please try again.</p>');
+ });
+ 
+-function password(string $role): string
++function db_dsn(): string
+ {
+-    $env = ['app_owner' => ['OWNER_DB_PASSWORD', 'Owner#2026'], 'app_staff' => ['STAFF_DB_PASSWORD', 'Staff#2026'],
+-            'app_manager' => ['MANAGER_DB_PASSWORD', 'Manager#2026']];
+-    return getenv($env[$role][0]) ?: $env[$role][1];
++    return sprintf('pgsql:host=%s;port=%s;dbname=%s;target_session_attrs=read-write;connect_timeout=3',
++        getenv('DB_HOSTS') ?: 'localhost', getenv('DB_PORTS') ?: '5432', getenv('DB_NAME') ?: 'expiryguard_db');
++}
++
++function db_connect(string $role, string $pass): PDO
++{
++    return new PDO(db_dsn(), $role, $pass, [
++        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
++        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
++    ]);
+ }
+ 
+ /** Run one statement as the logged-in user's database role. DB_HOSTS / DB_PORTS accept lists for failover. */
+ function db(string $sql, array $args = []): array
+ {
+-    $dsn = sprintf('pgsql:host=%s;port=%s;dbname=%s;target_session_attrs=read-write;connect_timeout=3',
+-        getenv('DB_HOSTS') ?: 'localhost', getenv('DB_PORTS') ?: '5432', getenv('DB_NAME') ?: 'expiryguard_db');
+-    $role = $_SESSION['db_user'];
+-    $pdo = new PDO($dsn, $role, password($role), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+-                                                  PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
++    $role = $_SESSION['db_user'] ?? '';
++    $pass = $_SESSION['db_pass'] ?? '';
++    if ($role === '' || $pass === '') redirect('/login.php');
++    $pdo = db_connect($role, $pass);
+     $st = $pdo->prepare($sql);
+     $st->execute($args);
+     return $st->columnCount() ? $st->fetchAll() : [];
+ }
+ 
+ function h($value): string { return htmlspecialchars((string) ($value ?? ''), ENT_QUOTES); }
+-/** Bootstrap colour class for a risk level or audit action. */
++/** Bootstrap colour class for a risk level, transaction type, or audit action. */
+ function badge(string $level): string
+ {
+-    return ['HIGH' => 'text-bg-danger', 'EXPIRED' => 'text-bg-danger', 'MODERATE' => 'text-bg-gold',
+-            'LOW' => 'text-bg-green'][$level] ?? 'text-bg-secondary';
++    return [
++        'HIGH' => 'text-bg-danger', 'EXPIRED' => 'text-bg-danger', 'DISPOSAL' => 'text-bg-danger',
++        'MODERATE' => 'text-bg-gold', 'MARKDOWN' => 'text-bg-gold',
++        'LOW' => 'text-bg-green', 'SOLD' => 'text-bg-green',
++        'STOCK_IN' => 'text-bg-secondary',
++    ][$level] ?? 'text-bg-secondary';
+ }
+ function flash(string $message, string $type = 'ok'): void { $_SESSION['flash'][] = [$type, $message]; }
+ function redirect(string $to) { header("Location: $to"); exit; }
++function csrf_token(): string
++{
++    if (empty($_SESSION['csrf_token'])) {
++        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
++    }
++    return $_SESSION['csrf_token'];
++}
++function csrf_field(): string { return '<input type="hidden" name="csrf_token" value="' . h(csrf_token()) . '">'; }
++function verify_csrf(): void
++{
++    $token = $_POST['csrf_token'] ?? '';
++    if (!is_string($token) || !hash_equals(csrf_token(), $token)) {
++        http_response_code(403);
++        flash('Invalid or expired form token. Please try again.', 'error');
++        redirect($_SERVER['REQUEST_URI'] ?? '/index.php');
++    }
++}
+ function is_owner(): bool { return ($_SESSION['db_user'] ?? '') === 'app_owner'; }
+ function can_edit(): bool { return in_array($_SESSION['db_user'] ?? '', ['app_owner', 'app_staff']); }
++function role_label(): string
++{
++    return ['app_owner' => 'Owner', 'app_staff' => 'Staff', 'app_manager' => 'Manager'][$_SESSION['db_user'] ?? ''] ?? '';
++}
+ 
+ /** Call a stored procedure; flash success or the database's own error message. */
+ function act(string $sql, array $args, string $done): void
+@@ -58,6 +106,35 @@ function act(string $sql, array $args, string $done): void
+     }
+ }
+ 
++/** Lightweight active product list for dropdowns (falls back if 13_improvements.sql is not yet applied). */
++function product_options(): array
++{
++    try {
++        return db('SELECT * FROM expiryguard.fn_product_options()');
++    } catch (PDOException $e) {
++        if ($e->getCode() !== '42883') throw $e;
++        return db('SELECT product_id, product_name FROM expiryguard.fn_search_products()');
++    }
++}
++
++/** Render First / Previous / Page X of Y / Next / Last pagination bar. */
++function render_pager(int $page, int $pages, string $qs = '', string $param = 'page'): string
++{
++    if ($pages <= 1) return '';
++    $prefix = $qs !== '' ? $qs . '&' : '';
++    $prev = $page > 1
++        ? '<a href="?' . $prefix . $param . '=1">&laquo; First</a><a href="?' . $prefix . $param . '=' . ($page - 1) . '">&larr; Previous</a>'
++        : '';
++    $next = $page < $pages
++        ? '<a href="?' . $prefix . $param . '=' . ($page + 1) . '">Next &rarr;</a><a href="?' . $prefix . $param . '=' . $pages . '">Last &raquo;</a>'
++        : '';
++    return '<div class="d-flex justify-content-between align-items-center mb-3">'
++         . '<span class="d-flex gap-3">' . $prev . '</span>'
++         . '<span>Page ' . number_format($page) . ' of ' . number_format($pages) . '</span>'
++         . '<span class="d-flex gap-3">' . $next . '</span>'
++         . '</div>';
++}
++
+ /** Sections the current role may open. The manager's list comes live from the database. */
+ function sections(): array
+ {
+diff --git a/includes/header.php b/includes/header.php
+index 3ca11f1..dbf9484 100644
+--- a/includes/header.php
++++ b/includes/header.php
+@@ -27,7 +27,9 @@
+           <?php endforeach; ?>
+         <?php endif; ?>
+       </ul>
+-      <form method="post" action="/logout.php" class="d-flex">
++      <form method="post" action="/logout.php" class="d-flex align-items-center gap-2">
++        <?= csrf_field() ?>
++        <span class="badge text-bg-light"><?= h(role_label()) ?></span>
+         <button class="btn btn-gold btn-sm">Logout (<?= h($_SESSION['username']) ?>)</button>
+       </form>
+     </div>
+diff --git a/index.php b/index.php
+index 00925a3..42c232b 100644
+--- a/index.php
++++ b/index.php
+@@ -3,6 +3,7 @@ require __DIR__ . '/includes/db.php';
+ access('dashboard');
+ 
+ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
++    verify_csrf();
+     if (isset($_POST['refresh'])) act('CALL expiryguard.sp_refresh_risk()', [], 'Risk scores refreshed');
+     if (isset($_POST['ack'])) act('CALL expiryguard.sp_acknowledge_alert(?, ?)', [$_POST['ack'], $_SESSION['uid']], 'Alert acknowledged');
+     redirect('/index.php');
+@@ -24,18 +25,30 @@ require __DIR__ . '/includes/header.php';
+   </div>
+   <?php endforeach; ?>
+ </div>
+-<div class="d-flex justify-content-between align-items-center mb-2">
+-  <h2>Open alerts</h2>
+-  <?php if (is_owner()): ?><form method="post"><button class="btn btn-green" name="refresh" value="1">Refresh risk scores</button></form><?php endif; ?>
++<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
++  <div class="d-flex align-items-baseline gap-2">
++    <h2>Open alerts</h2>
++    <?php if ($s['open_alerts'] > 0): ?>
++      <span class="small text-muted">Showing <?= count($alerts) ?> of <?= number_format((int) $s['open_alerts']) ?></span>
++    <?php endif; ?>
++  </div>
++  <div class="d-flex gap-2">
++    <?php if (in_array('batches', sections())): ?>
++      <a href="/batches.php?days=7" class="btn btn-outline-secondary btn-sm">Expiring &le; 7d</a>
++    <?php endif; ?>
++    <?php if (is_owner()): ?><form method="post"><?= csrf_field() ?><button class="btn btn-green btn-sm" name="refresh" value="1">Refresh risk scores</button></form><?php endif; ?>
++  </div>
+ </div>
+ <div class="table-responsive bg-white border rounded mb-4"><table class="table table-hover align-middle mb-0">
+-  <tr><th>Type</th><th>Details</th><th></th></tr>
++  <thead><tr><th>Type</th><th>Details</th><th></th></tr></thead>
++  <tbody>
+   <?php foreach ($alerts as $a): ?>
+   <tr>
+     <td><span class="badge <?= badge($a['alert_type'] === 'EXPIRED' ? 'HIGH' : 'MODERATE') ?>"><?= h($a['alert_type']) ?></span></td>
+-    <td><?= h($a['message']) ?></td>
+-    <td><?php if (can_edit()): ?><form method="post"><button class="btn btn-green btn-sm" name="ack" value="<?= h($a['alert_id']) ?>">Acknowledge</button></form><?php endif; ?></td>
++    <td class="wrap"><?= h($a['message']) ?></td>
++    <td><?php if (can_edit()): ?><form method="post"><?= csrf_field() ?><button class="btn btn-green btn-sm" name="ack" value="<?= h($a['alert_id']) ?>">Acknowledge</button></form><?php endif; ?></td>
+   </tr>
+   <?php endforeach; if (!$alerts): ?><tr><td colspan="3">No open alerts.</td></tr><?php endif; ?>
++  </tbody>
+ </table></div>
+ <?php require __DIR__ . '/includes/footer.php'; ?>
+diff --git a/login.php b/login.php
+index b73bd9d..3280329 100644
+--- a/login.php
++++ b/login.php
+@@ -2,21 +2,36 @@
+ require __DIR__ . '/includes/db.php';
+ 
+ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+-    $user = USERS[$_POST['username'] ?? ''] ?? null;
+-    if ($user && hash_equals(password($user[1]), $_POST['password'] ?? '')) {
+-        session_regenerate_id(true);
+-        $_SESSION = ['uid' => $user[0], 'db_user' => $user[1], 'username' => $_POST['username']];
+-        redirect('/index.php');
++    verify_csrf();
++    $username = $_POST['username'] ?? '';
++    $pass = $_POST['password'] ?? '';
++    $user = USERS[$username] ?? null;
++    if ($user && $pass !== '') {
++        try {
++            db_connect($user[1], $pass);
++            session_regenerate_id(true);
++            $_SESSION = ['uid' => $user[0], 'db_user' => $user[1], 'db_pass' => $pass, 'username' => $username];
++            redirect('/index.php');
++        } catch (PDOException $e) {
++            if (!str_contains(strtolower($e->getMessage()), 'authentication failed')
++                && !in_array((string) $e->getCode(), ['28P01', '28000'], true)) {
++                throw $e;
++            }
++        }
+     }
+     flash('Invalid username or password', 'error');
+ }
+ require __DIR__ . '/includes/header.php';
+ ?>
+ <form method="post" class="card card-body d-flex flex-column gap-3 mx-auto mt-5" style="max-width:380px">
++  <?= csrf_field() ?>
+   <h1 class="brand text-center">Expiry<span>Guard</span></h1>
+   <p class="text-center text-muted mb-0">Expiry risk scoring and alerts</p>
+-  <input class="form-control" name="username" placeholder="Username (owner01, staff01)" required autofocus>
+-  <input class="form-control" name="password" type="password" placeholder="Password" required>
++  <input class="form-control" name="username" placeholder="Username (owner01, staff01, manager01)" required autofocus>
++  <div class="input-group">
++    <input class="form-control" id="loginPassword" name="password" type="password" placeholder="Password" required>
++    <button class="btn btn-outline-secondary" type="button" data-toggle-password="loginPassword">Show</button>
++  </div>
+   <button class="btn btn-green">Log in</button>
+ </form>
+ <?php require __DIR__ . '/includes/footer.php'; ?>
+diff --git a/logout.php b/logout.php
+index 9ce49e0..a38c425 100644
+--- a/logout.php
++++ b/logout.php
+@@ -1,4 +1,13 @@
+ <?php
+ require __DIR__ . '/includes/db.php';
++if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
++    redirect('/index.php');
++}
++verify_csrf();
++$_SESSION = [];
++if (ini_get('session.use_cookies')) {
++    $params = session_get_cookie_params();
++    setcookie(session_name(), '', time() - 42000, $params['path'], $params['domain'], $params['secure'], $params['httponly']);
++}
+ session_destroy();
+ redirect('/login.php');
+diff --git a/permissions.php b/permissions.php
+index 930e253..10cb179 100644
+--- a/permissions.php
++++ b/permissions.php
+@@ -3,6 +3,7 @@ require __DIR__ . '/includes/db.php';
+ access(null, true);
+ 
+ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
++    verify_csrf();
+     $procedure = ['grant' => 'sp_grant_access', 'revoke' => 'sp_revoke_access'][$_POST['action'] ?? ''] ?? null;
+     if ($procedure) {
+         act("CALL expiryguard.$procedure(?, ?)", [$_POST['section'], $_SESSION['uid']],
+@@ -16,19 +17,22 @@ require __DIR__ . '/includes/header.php';
+ <h1>Permissions</h1>
+ <p>Choose which parts of the database the manager (<b>manager01</b>) can read. Each change runs a real PostgreSQL GRANT or REVOKE.</p>
+ <div class="table-responsive bg-white border rounded mb-4"><table class="table table-hover align-middle mb-0">
+-  <tr><th>Section</th><th>What it unlocks</th><th>Status</th><th>Granted by</th><th></th></tr>
++  <thead><tr><th>Section</th><th>What it unlocks</th><th>Status</th><th>Granted by</th><th></th></tr></thead>
++  <tbody>
+   <?php foreach ($rows as $p): $on = $p['is_granted']; ?>
+   <tr>
+-    <td><?= h($p['section']) ?></td><td><?= h($p['description']) ?></td>
++    <td><?= h($p['section']) ?></td><td class="wrap"><?= h($p['description']) ?></td>
+     <td><span class="badge <?= badge($on ? 'LOW' : '') ?>"><?= $on ? 'Granted' : 'No access' ?></span></td>
+     <td><?= $on ? h($p['granted_by'] . ', ' . substr($p['granted_at'], 0, 16)) : '-' ?></td>
+     <td>
+       <form method="post">
++        <?= csrf_field() ?>
+         <input type="hidden" name="section" value="<?= h($p['section']) ?>">
+         <button name="action" value="<?= $on ? 'revoke' : 'grant' ?>" class="btn btn-sm <?= $on ? 'btn-danger' : 'btn-green' ?>"><?= $on ? 'Revoke' : 'Grant' ?></button>
+       </form>
+     </td>
+   </tr>
+   <?php endforeach; ?>
++  </tbody>
+ </table></div>
+ <?php require __DIR__ . '/includes/footer.php'; ?>
+diff --git a/products.php b/products.php
+index bfabe18..c8c9596 100644
+--- a/products.php
++++ b/products.php
+@@ -3,6 +3,7 @@ require __DIR__ . '/includes/db.php';
+ access('products');
+ 
+ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
++    verify_csrf();
+     $f = $_POST;
+     $uid = $_SESSION['uid'];
+     if (isset($f['delete'])) {
+@@ -16,7 +17,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+             act('CALL expiryguard.sp_add_product(?,?,?,?,?,?,?,NULL)', [$f['sku'], ...$common, $uid], 'Product added');
+         }
+     }
+-    redirect('/products.php');
++    $params = array_filter([
++        'q' => trim($_GET['q'] ?? ''),
++        'category' => $_GET['category'] ?? '',
++        'risk' => $_GET['risk'] ?? '',
++    ], fn($v) => $v !== '');
++    redirect('/products.php' . ($params ? '?' . http_build_query($params) : ''));
+ }
+ $q = trim($_GET['q'] ?? '');
+ $category = ($_GET['category'] ?? '') !== '' ? (int) $_GET['category'] : null;
+@@ -36,9 +42,19 @@ try {
+     if ($risk !== null) $rows = array_values(array_filter($rows, fn($r) => $r['highest_risk'] === $risk));
+ }
+ $cats = db('SELECT * FROM expiryguard.fn_categories()');
++$total = count($rows);
++$pages = max((int) ceil($total / PAGE_SIZE), 1);
++$page = min(max((int) ($_GET['page'] ?? 1), 1), $pages);
++$rows = array_slice($rows, ($page - 1) * PAGE_SIZE, PAGE_SIZE);
++$qs = http_build_query(array_filter(['q' => $q, 'category' => $category, 'risk' => $risk], fn($v) => $v !== '' && $v !== null));
+ require __DIR__ . '/includes/header.php';
+ ?>
+-<h1>Products</h1>
++<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
++  <h1 class="mb-0">Products</h1>
++  <?php if (is_owner() && !$item): ?>
++    <button class="btn btn-green" type="button" data-bs-toggle="collapse" data-bs-target="#productForm" aria-expanded="false">+ Add product</button>
++  <?php endif; ?>
++</div>
+ <form class="d-flex flex-wrap gap-2 align-items-center mb-3">
+   <input class="form-control w-auto" name="q" value="<?= h($q) ?>" placeholder="Search name or SKU">
+   <select class="form-select w-auto" name="category">
+@@ -55,40 +71,69 @@ require __DIR__ . '/includes/header.php';
+   </select>
+   <button class="btn btn-green">Search</button>
+   <a href="/products.php" class="btn btn-outline-secondary">Reset</a>
+-  <span class="small text-muted"><?= count($rows) ?> products</span>
++  <span class="small text-muted"><?= number_format($total) ?> products</span>
+ </form>
+ <?php if (is_owner()): ?>
+-<form method="post" class="card card-body d-flex flex-row flex-wrap gap-2 align-items-center mb-3">
+-  <h2><?= $item ? 'Edit' : 'Add' ?> product</h2>
+-  <?php if ($item): ?><input type="hidden" name="id" value="<?= h($item['product_id']) ?>"><?php endif; ?>
+-  <input class="form-control w-auto" name="sku" placeholder="SKU" value="<?= h($item['sku'] ?? '') ?>" <?= $item ? 'readonly' : 'required' ?>>
+-  <input class="form-control w-auto" name="name" placeholder="Name" value="<?= h($item['product_name'] ?? '') ?>" required>
+-  <select class="form-select w-auto" name="category_id">
+-    <?php foreach ($cats as $c): ?>
+-    <option value="<?= h($c['category_id']) ?>" <?= $item && $item['category_id'] == $c['category_id'] ? 'selected' : '' ?>><?= h($c['category_name']) ?></option>
+-    <?php endforeach; ?>
+-  </select>
+-  <input class="form-control w-auto" name="cost" type="number" step="0.01" min="0" placeholder="Cost" value="<?= h($item['unit_cost'] ?? '') ?>" required>
+-  <input class="form-control w-auto" name="price" type="number" step="0.01" min="0" placeholder="Price" value="<?= h($item['unit_price'] ?? '') ?>" required>
+-  <input class="form-control w-auto" name="reorder" type="number" min="0" placeholder="Reorder level" value="<?= h($item['reorder_level'] ?? 20) ?>" required>
+-  <?php if ($item): ?><label><input class="form-check-input me-1" type="checkbox" name="active" <?= $item['is_active'] ? 'checked' : '' ?>> Active</label><?php endif; ?>
+-  <button class="btn btn-green">Save</button><?php if ($item): ?><a href="/products.php" class="btn btn-outline-secondary">Cancel</a><?php endif; ?>
+-</form>
++<div class="collapse <?= $item ? 'show' : '' ?> mb-3" id="productForm">
++  <form method="post" class="card card-body">
++    <?= csrf_field() ?>
++    <h2 class="mb-3"><?= $item ? 'Edit' : 'Add' ?> product</h2>
++    <?php if ($item): ?><input type="hidden" name="id" value="<?= h($item['product_id']) ?>"><?php endif; ?>
++    <div class="row g-2 align-items-end">
++      <div class="col-6 col-md-2">
++        <label class="form-label small mb-1" for="prodSku">SKU</label>
++        <input class="form-control" id="prodSku" name="sku" placeholder="SKU-0091" value="<?= h($item['sku'] ?? '') ?>" <?= $item ? 'readonly' : 'required' ?>>
++      </div>
++      <div class="col-12 col-md-3">
++        <label class="form-label small mb-1" for="prodName">Name</label>
++        <input class="form-control" id="prodName" name="name" placeholder="Product name" value="<?= h($item['product_name'] ?? '') ?>" required>
++      </div>
++      <div class="col-6 col-md-2">
++        <label class="form-label small mb-1" for="prodCat">Category</label>
++        <select class="form-select" id="prodCat" name="category_id">
++          <?php foreach ($cats as $c): ?>
++          <option value="<?= h($c['category_id']) ?>" <?= $item && $item['category_id'] == $c['category_id'] ? 'selected' : '' ?>><?= h($c['category_name']) ?></option>
++          <?php endforeach; ?>
++        </select>
++      </div>
++      <div class="col-4 col-md-1">
++        <label class="form-label small mb-1" for="prodCost">Cost (₱)</label>
++        <input class="form-control" id="prodCost" name="cost" type="number" step="0.01" min="0" value="<?= h($item['unit_cost'] ?? '') ?>" required>
++      </div>
++      <div class="col-4 col-md-1">
++        <label class="form-label small mb-1" for="prodPrice">Price (₱)</label>
++        <input class="form-control" id="prodPrice" name="price" type="number" step="0.01" min="0" value="<?= h($item['unit_price'] ?? '') ?>" required>
++      </div>
++      <div class="col-4 col-md-1">
++        <label class="form-label small mb-1" for="prodReorder">Reorder</label>
++        <input class="form-control" id="prodReorder" name="reorder" type="number" min="0" value="<?= h($item['reorder_level'] ?? 20) ?>" required>
++      </div>
++      <div class="col-12 col-md-2 d-flex gap-2 align-items-center">
++        <?php if ($item): ?><label class="form-check-label me-1"><input class="form-check-input me-1" type="checkbox" name="active" <?= $item['is_active'] ? 'checked' : '' ?>> Active</label><?php endif; ?>
++        <button class="btn btn-green">Save</button>
++        <?php if ($item): ?><a href="/products.php" class="btn btn-outline-secondary">Cancel</a><?php endif; ?>
++      </div>
++    </div>
++  </form>
++</div>
+ <?php endif; ?>
+ <div class="table-responsive bg-white border rounded mb-4"><table class="table table-hover align-middle mb-0">
+-  <tr><th>SKU</th><th>Name</th><th>Category</th><th>Price</th><th>On hand</th><th>Nearest expiry</th><th>Risk</th><?php if (is_owner()): ?><th>Actions</th><?php endif; ?></tr>
++  <thead><tr><th>SKU</th><th>Name</th><th>Category</th><th>Price</th><th>On hand</th><th>Nearest expiry</th><th>Risk</th><?php if (is_owner()): ?><th>Actions</th><?php endif; ?></tr></thead>
++  <tbody>
+   <?php foreach ($rows as $p): ?>
+   <tr>
+-    <td><?= h($p['sku']) ?></td><td><?= h($p['product_name']) ?></td><td><?= h($p['category_name']) ?></td>
++    <td><?= h($p['sku']) ?></td><td class="wrap"><?= h($p['product_name']) ?></td><td><?= h($p['category_name']) ?></td>
+     <td>₱<?= h($p['unit_price']) ?></td><td><?= h($p['total_on_hand']) ?></td><td><?= h($p['nearest_expiry'] ?: '-') ?></td>
+     <td><span class="badge <?= badge($p['highest_risk']) ?>"><?= h($p['highest_risk']) ?></span></td>
+     <?php if (is_owner()): ?>
+     <td><div class="d-flex gap-2 align-items-center">
+       <form method="get"><input type="hidden" name="edit" value="<?= h($p['product_id']) ?>"><button class="btn btn-gold btn-sm">Edit</button></form>
+-      <form method="post" data-confirm="Delete this product?"><button class="btn btn-danger btn-sm" name="delete" value="<?= h($p['product_id']) ?>">Delete</button></form>
++      <form method="post" data-confirm="Delete this product?"><?= csrf_field() ?><button class="btn btn-danger btn-sm" name="delete" value="<?= h($p['product_id']) ?>">Delete</button></form>
+     </div></td>
+     <?php endif; ?>
+   </tr>
+-  <?php endforeach; if (!$rows): ?><tr><td colspan="8">No products match your filters.</td></tr><?php endif; ?>
++  <?php endforeach; if (!$rows): ?><tr><td colspan="<?= is_owner() ? 8 : 7 ?>">No products match your filters.</td></tr><?php endif; ?>
++  </tbody>
+ </table></div>
++<?= render_pager($page, $pages, $qs) ?>
+ <?php require __DIR__ . '/includes/footer.php'; ?>
+\ No newline at end of file
+diff --git a/report.php b/report.php
+index da1c9db..cb41f33 100644
+--- a/report.php
++++ b/report.php
+@@ -5,24 +5,54 @@ access('reports');
+ $start = $_GET['start'] ?? date('Y-m-d', strtotime('-30 days'));
+ $end = $_GET['end'] ?? date('Y-m-d');
+ $waste = db('SELECT * FROM expiryguard.fn_waste_report(?, ?) LIMIT 20', [$start, $end]);
++if (($_GET['export'] ?? '') === 'csv') {
++    header('Content-Type: text/csv; charset=utf-8');
++    header('Content-Disposition: attachment; filename="waste_report_' . preg_replace('/[^0-9-]/', '', $start) . '_to_' . preg_replace('/[^0-9-]/', '', $end) . '.csv"');
++    $out = fopen('php://output', 'w');
++    fputcsv($out, ['Category', 'Product', 'Disposed', 'Loss', 'Units moved', 'Waste %']);
++    foreach ($waste as $w) {
++        fputcsv($out, [$w['category_name'], $w['product_name'], $w['units_disposed'], $w['loss_value'], $w['units_moved'], $w['waste_rate_pct']]);
++    }
++    fclose($out);
++    exit;
++}
+ $frequent = db('SELECT * FROM expiryguard.fn_frequently_at_risk(10)');
++$totDisposed = array_sum(array_column($waste, 'units_disposed'));
++$totLoss = array_sum(array_map(fn($w) => (float) $w['loss_value'], $waste));
++$totMoved = array_sum(array_column($waste, 'units_moved'));
+ require __DIR__ . '/includes/header.php';
+ ?>
+ <h1>Reports</h1>
+-<form class="d-flex flex-wrap gap-2 align-items-center mb-3">
+-  <input class="form-control w-auto" type="date" name="start" value="<?= h($start) ?>"><input class="form-control w-auto" type="date" name="end" value="<?= h($end) ?>"><button class="btn btn-green">Run</button>
++<form class="d-flex flex-wrap gap-2 align-items-center mb-2">
++  <input class="form-control w-auto" type="date" name="start" value="<?= h($start) ?>">
++  <input class="form-control w-auto" type="date" name="end" value="<?= h($end) ?>">
++  <button class="btn btn-green">Run</button>
++  <a href="?start=<?= h(urlencode($start)) ?>&end=<?= h(urlencode($end)) ?>&export=csv" class="btn btn-outline-secondary">Download CSV</a>
+ </form>
+-<h2>Waste by product (top 20 by loss)</h2>
++<div class="d-flex flex-wrap gap-1 mb-3">
++  <?php foreach ([7 => 'Last 7d', 30 => 'Last 30d', 90 => 'Last 90d'] as $d => $label):
++    $sDate = date('Y-m-d', strtotime("-$d days")); $eDate = date('Y-m-d'); ?>
++    <a href="?start=<?= $sDate ?>&end=<?= $eDate ?>" class="btn btn-sm <?= ($start === $sDate && $end === $eDate) ? 'btn-green' : 'btn-outline-secondary' ?>"><?= $label ?></a>
++  <?php endforeach; ?>
++</div>
++<h2 class="mb-2">Waste by product (top 20 by loss)</h2>
+ <div class="table-responsive bg-white border rounded mb-4"><table class="table table-hover align-middle mb-0">
+-  <tr><th>Category</th><th>Product</th><th>Disposed</th><th>Loss</th><th>Units moved</th><th>Waste %</th></tr>
++  <thead><tr><th>Category</th><th>Product</th><th>Disposed</th><th>Loss</th><th>Units moved</th><th>Waste %</th></tr></thead>
++  <tbody>
+   <?php foreach ($waste as $w): ?>
+-  <tr><td><?= h($w['category_name']) ?></td><td><?= h($w['product_name']) ?></td><td><?= h($w['units_disposed']) ?></td>
+-      <td>₱<?= number_format((float) $w['loss_value'], 2) ?></td><td><?= h($w['units_moved']) ?></td><td><?= h($w['waste_rate_pct']) ?></td></tr>
+-  <?php endforeach; ?>
++  <tr><td><?= h($w['category_name']) ?></td><td class="wrap"><?= h($w['product_name']) ?></td><td><?= number_format((int) $w['units_disposed']) ?></td>
++      <td>₱<?= number_format((float) $w['loss_value'], 2) ?></td><td><?= number_format((int) $w['units_moved']) ?></td><td><?= h($w['waste_rate_pct']) ?>%</td></tr>
++  <?php endforeach; if (!$waste): ?><tr><td colspan="6">No waste or stock-out records in this date range.</td></tr><?php endif; ?>
++  </tbody>
++  <?php if ($waste): ?>
++  <tfoot><tr class="fw-bold table-light"><td colspan="2">Total (top <?= count($waste) ?>)</td><td><?= number_format($totDisposed) ?></td><td>₱<?= number_format($totLoss, 2) ?></td><td><?= number_format($totMoved) ?></td><td></td></tr></tfoot>
++  <?php endif; ?>
+ </table></div>
+-<h2>Products most often at risk</h2>
++<h2 class="mb-2">Products most often at risk</h2>
+ <div class="table-responsive bg-white border rounded mb-4"><table class="table table-hover align-middle mb-0">
+-  <tr><th>Product</th><th>Alerts</th></tr>
+-  <?php foreach ($frequent as $f): ?><tr><td><?= h($f['product_name']) ?></td><td><?= h($f['alert_count']) ?></td></tr><?php endforeach; ?>
++  <thead><tr><th>Product</th><th>Alerts</th></tr></thead>
++  <tbody>
++  <?php foreach ($frequent as $f): ?><tr><td class="wrap"><?= h($f['product_name']) ?></td><td><?= number_format((int) $f['alert_count']) ?></td></tr><?php endforeach; if (!$frequent): ?><tr><td colspan="2">No risk alerts recorded yet.</td></tr><?php endif; ?>
++  </tbody>
+ </table></div>
+ <?php require __DIR__ . '/includes/footer.php'; ?>
+diff --git a/requirements.txt b/requirements.txt
+deleted file mode 100644
+index 16bcbaa..0000000
+--- a/requirements.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-Flask>=3.0
+-psycopg2-binary>=2.9
+diff --git a/static/style.css b/static/style.css
+deleted file mode 100644
+index 9eb1167..0000000
+--- a/static/style.css
++++ /dev/null
+@@ -1,27 +0,0 @@
+-:root { --bg:#f6f7f9; --card:#fff; --text:#1f2933; --line:#e1e5ea; --brand:#1f7a4d;
+-        --high:#c62828; --moderate:#e08a00; --low:#2e7d32; }
+-* { box-sizing: border-box; }
+-body { margin:0; font:16px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+-main { max-width:1100px; margin:0 auto; padding:1rem; }
+-nav { display:flex; flex-wrap:wrap; gap:1rem; align-items:center; padding:.75rem 1rem; background:var(--brand); color:#fff; }
+-nav a { color:#fff; text-decoration:none; }
+-.right { margin-left:auto; }
+-h1 { font-size:1.5rem; } h2 { font-size:1.1rem; margin:0; }
+-.cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:.75rem; margin-bottom:1rem; }
+-.card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:1rem; }
+-.cards .card { display:flex; flex-direction:column; border-left:4px solid var(--line); }
+-.cards b { font-size:1.6rem; }
+-.card.HIGH { border-left-color:var(--high); } .card.MODERATE { border-left-color:var(--moderate); } .card.LOW { border-left-color:var(--low); }
+-.row { display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin-bottom:.75rem; }
+-.between { justify-content:space-between; }
+-.col { display:flex; flex-direction:column; gap:.75rem; } .narrow { max-width:360px; margin:3rem auto; }
+-.scroll { overflow-x:auto; background:var(--card); border:1px solid var(--line); border-radius:8px; }
+-table { width:100%; border-collapse:collapse; } th, td { padding:.5rem .75rem; border-bottom:1px solid var(--line); text-align:left; white-space:nowrap; }
+-td:nth-child(2) { white-space:normal; }
+-input, select, button { font:inherit; padding:.4rem .6rem; border:1px solid var(--line); border-radius:6px; }
+-input.short { width:4.5rem; }
+-button { background:var(--brand); color:#fff; border-color:var(--brand); cursor:pointer; } button.danger { background:var(--high); border-color:var(--high); }
+-.badge { padding:.1rem .5rem; border-radius:999px; color:#fff; font-size:.8rem; background:#7b8794; }
+-.badge.HIGH { background:var(--high); } .badge.MODERATE { background:var(--moderate); } .badge.LOW { background:var(--low); }
+-.flash { padding:.6rem 1rem; border-radius:6px; background:#e3f4ea; } .flash.error { background:#fde8e8; color:var(--high); }
+-@media (max-width:600px) { .row input, .row select, .row .card h2 { flex:1 1 100%; } }
+diff --git a/templates/audit.html b/templates/audit.html
+deleted file mode 100644
+index 0d42d29..0000000
+--- a/templates/audit.html
++++ /dev/null
+@@ -1,14 +0,0 @@
+-{% extends "base.html" %}{% block content %}
+-<h1>Access audit</h1>
+-<p>Every access the owner gave to, or took from, the manager. Recorded automatically by a database trigger.</p>
+-<div class="scroll"><table>
+-  <tr><th>When</th><th>Action</th><th>Section</th><th>Manager</th><th>Changed by (owner)</th></tr>
+-  {% for a in rows %}
+-  <tr>
+-    <td>{{ a.logged_at.strftime("%Y-%m-%d %H:%M:%S") }}</td>
+-    <td><span class="badge {{ 'LOW' if a.action == 'GRANT' else 'HIGH' }}">{{ a.action }}</span></td>
+-    <td>{{ a.section }}</td><td>{{ a.manager or '-' }}</td><td>{{ a.owner or '-' }}</td>
+-  </tr>
+-  {% else %}<tr><td colspan="5">No access changes yet.</td></tr>{% endfor %}
+-</table></div>
+-{% endblock %}
+diff --git a/templates/base.html b/templates/base.html
+deleted file mode 100644
+index 22cbbd7..0000000
+--- a/templates/base.html
++++ /dev/null
+@@ -1,27 +0,0 @@
+-<!doctype html>
+-<html lang="en">
+-<head>
+-  <meta charset="utf-8">
+-  <meta name="viewport" content="width=device-width, initial-scale=1">
+-  <title>ExpiryGuard</title>
+-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+-</head>
+-<body>
+-{% if session.uid %}
+-<nav>
+-  <b>ExpiryGuard</b>
+-  {% for name, path in [("dashboard", "/"), ("products", "/products"), ("batches", "/batches"), ("transactions", "/transactions"), ("reports", "/report")] if name in allowed %}
+-  <a href="{{ path }}">{{ name | capitalize }}</a>
+-  {% endfor %}
+-  {% if is_owner %}<a href="/permissions">Permissions</a><a href="/audit">Audit</a>{% endif %}
+-  <a href="/logout" class="right">Logout ({{ session.username }})</a>
+-</nav>
+-{% endif %}
+-<main>
+-  {% for category, message in get_flashed_messages(with_categories=true) %}
+-  <p class="flash {{ category }}">{{ message }}</p>
+-  {% endfor %}
+-  {% block content %}{% endblock %}
+-</main>
+-</body>
+-</html>
+diff --git a/templates/batches.html b/templates/batches.html
+deleted file mode 100644
+index f74b92a..0000000
+--- a/templates/batches.html
++++ /dev/null
+@@ -1,33 +0,0 @@
+-{% extends "base.html" %}{% block content %}
+-<h1>Batches (FEFO)</h1>
+-{% if can_edit %}
+-<form method="post" action="/batches/receive" class="card row">
+-  <h2>Receive stock</h2>
+-  <select name="product_id">{% for p in products %}<option value="{{ p.product_id }}">{{ p.product_name }}</option>{% endfor %}</select>
+-  <input name="qty" type="number" min="1" placeholder="Quantity" required>
+-  <input name="expiry" type="date" required>
+-  <button>Add batch</button>
+-</form>
+-{% endif %}
+-<form class="row">
+-  <label>Expiring within <input name="days" type="number" min="0" value="{{ days if days is not none }}" placeholder="all"> days</label>
+-  <button>Filter</button>
+-</form>
+-<div class="scroll"><table>
+-  <tr><th>#</th><th>Product</th><th>Qty</th><th>Expiry</th><th>Days left</th><th>Risk</th>{% if can_edit %}<th>Record stock out</th>{% endif %}{% if is_owner %}<th></th>{% endif %}</tr>
+-  {% for b in rows %}
+-  <tr>
+-    <td>{{ b.batch_id }}</td><td>{{ b.product_name }}</td><td>{{ b.qty_on_hand }}</td><td>{{ b.expiry_date }}</td>
+-    <td>{{ b.days_left }}</td>
+-    <td><span class="badge {{ b.risk_level }}">{{ b.risk_level }} {{ b.risk_score }}</span></td>
+-    {% if can_edit %}<td><form method="post" action="/batches/{{ b.batch_id }}/out" class="row">
+-      <select name="type"><option>SOLD</option><option>MARKDOWN</option><option>DISPOSAL</option></select>
+-      <input name="qty" type="number" min="1" value="1" class="short"><button>Save</button>
+-    </form></td>{% endif %}
+-    {% if is_owner %}
+-    <td><form method="post" action="/batches/{{ b.batch_id }}/delete" onsubmit="return confirm('Delete this batch?')"><button class="danger">Delete</button></form></td>
+-    {% endif %}
+-  </tr>
+-  {% endfor %}
+-</table></div>
+-{% endblock %}
+diff --git a/templates/dashboard.html b/templates/dashboard.html
+deleted file mode 100644
+index c97b93b..0000000
+--- a/templates/dashboard.html
++++ /dev/null
+@@ -1,25 +0,0 @@
+-{% extends "base.html" %}{% block content %}
+-<h1>Dashboard</h1>
+-<div class="cards">
+-  <div class="card HIGH"><small>High risk</small><b>{{ s.high_risk }}</b></div>
+-  <div class="card MODERATE"><small>Moderate risk</small><b>{{ s.moderate_risk }}</b></div>
+-  <div class="card LOW"><small>Low risk</small><b>{{ s.low_risk }}</b></div>
+-  <div class="card"><small>Expired on shelf</small><b>{{ s.expired_on_shelf }}</b></div>
+-  <div class="card"><small>Value at risk</small><b>₱{{ "{:,.0f}".format(s.value_at_risk) }}</b></div>
+-  <div class="card"><small>Open alerts</small><b>{{ s.open_alerts }}</b></div>
+-</div>
+-<div class="row between">
+-  <h2>Open alerts</h2>
+-  {% if is_owner %}<form method="post" action="/refresh"><button>Refresh risk scores</button></form>{% endif %}
+-</div>
+-<div class="scroll"><table>
+-  <tr><th>Type</th><th>Details</th><th></th></tr>
+-  {% for a in alerts %}
+-  <tr>
+-    <td><span class="badge {{ 'HIGH' if a.alert_type == 'EXPIRED' else 'MODERATE' }}">{{ a.alert_type }}</span></td>
+-    <td>{{ a.message }}</td>
+-    <td>{% if can_edit %}<form method="post" action="/alerts/{{ a.alert_id }}/ack"><button>Acknowledge</button></form>{% endif %}</td>
+-  </tr>
+-  {% else %}<tr><td colspan="3">No open alerts.</td></tr>{% endfor %}
+-</table></div>
+-{% endblock %}
+diff --git a/templates/login.html b/templates/login.html
+deleted file mode 100644
+index cf28c42..0000000
+--- a/templates/login.html
++++ /dev/null
+@@ -1,8 +0,0 @@
+-{% extends "base.html" %}{% block content %}
+-<form method="post" class="card col narrow">
+-  <h1>ExpiryGuard</h1>
+-  <input name="username" placeholder="Username (owner01, staff01)" required autofocus>
+-  <input name="password" type="password" placeholder="Password" required>
+-  <button>Log in</button>
+-</form>
+-{% endblock %}
+diff --git a/templates/permissions.html b/templates/permissions.html
+deleted file mode 100644
+index a90f45d..0000000
+--- a/templates/permissions.html
++++ /dev/null
+@@ -1,19 +0,0 @@
+-{% extends "base.html" %}{% block content %}
+-<h1>Permissions</h1>
+-<p>Choose which parts of the database the manager (<b>manager01</b>) can read. Each change runs a real PostgreSQL GRANT or REVOKE.</p>
+-<div class="scroll"><table>
+-  <tr><th>Section</th><th>What it unlocks</th><th>Status</th><th>Granted by</th><th></th></tr>
+-  {% for p in rows %}
+-  <tr>
+-    <td>{{ p.section }}</td><td>{{ p.description }}</td>
+-    <td><span class="badge {{ 'LOW' if p.is_granted }}">{{ 'Granted' if p.is_granted else 'No access' }}</span></td>
+-    <td>{% if p.is_granted %}{{ p.granted_by }}, {{ p.granted_at.strftime("%Y-%m-%d %H:%M") }}{% else %}-{% endif %}</td>
+-    <td>
+-      <form method="post" action="/permissions/{{ p.section }}/{{ 'revoke' if p.is_granted else 'grant' }}">
+-        <button class="{{ 'danger' if p.is_granted }}">{{ 'Revoke' if p.is_granted else 'Grant' }}</button>
+-      </form>
+-    </td>
+-  </tr>
+-  {% endfor %}
+-</table></div>
+-{% endblock %}
+diff --git a/templates/products.html b/templates/products.html
+deleted file mode 100644
+index afef639..0000000
+--- a/templates/products.html
++++ /dev/null
+@@ -1,36 +0,0 @@
+-{% extends "base.html" %}{% block content %}
+-<h1>Products</h1>
+-<form class="row"><input name="q" value="{{ q }}" placeholder="Search name or SKU"><button>Search</button></form>
+-{% if is_owner %}
+-<form method="post" action="/products/save" class="card row">
+-  <h2>{{ 'Edit' if item else 'Add' }} product</h2>
+-  {% if item %}<input type="hidden" name="id" value="{{ item.product_id }}">{% endif %}
+-  <input name="sku" placeholder="SKU" value="{{ item.sku if item }}" {{ 'readonly' if item else 'required' }}>
+-  <input name="name" placeholder="Name" value="{{ item.product_name if item }}" required>
+-  <select name="category_id">
+-    {% for c in cats %}<option value="{{ c.category_id }}" {{ 'selected' if item and item.category_id == c.category_id }}>{{ c.category_name }}</option>{% endfor %}
+-  </select>
+-  <input name="cost" type="number" step="0.01" min="0" placeholder="Cost" value="{{ item.unit_cost if item }}" required>
+-  <input name="price" type="number" step="0.01" min="0" placeholder="Price" value="{{ item.unit_price if item }}" required>
+-  <input name="reorder" type="number" min="0" placeholder="Reorder level" value="{{ item.reorder_level if item else 20 }}" required>
+-  {% if item %}<label><input type="checkbox" name="active" {{ 'checked' if item.is_active }}> Active</label>{% endif %}
+-  <button>Save</button>{% if item %}<a href="/products">Cancel</a>{% endif %}
+-</form>
+-{% endif %}
+-<div class="scroll"><table>
+-  <tr><th>SKU</th><th>Name</th><th>Category</th><th>Price</th><th>On hand</th><th>Nearest expiry</th><th>Risk</th>{% if is_owner %}<th></th>{% endif %}</tr>
+-  {% for p in rows %}
+-  <tr>
+-    <td>{{ p.sku }}</td><td>{{ p.product_name }}</td><td>{{ p.category_name }}</td><td>₱{{ p.unit_price }}</td>
+-    <td>{{ p.total_on_hand }}</td><td>{{ p.nearest_expiry or '-' }}</td>
+-    <td><span class="badge {{ p.highest_risk }}">{{ p.highest_risk }}</span></td>
+-    {% if is_owner %}
+-    <td class="row">
+-      <a href="/products?edit={{ p.product_id }}">Edit</a>
+-      <form method="post" action="/products/{{ p.product_id }}/delete" onsubmit="return confirm('Delete this product?')"><button class="danger">Delete</button></form>
+-    </td>
+-    {% endif %}
+-  </tr>
+-  {% endfor %}
+-</table></div>
+-{% endblock %}
+diff --git a/templates/report.html b/templates/report.html
+deleted file mode 100644
+index 8ca2c78..0000000
+--- a/templates/report.html
++++ /dev/null
+@@ -1,19 +0,0 @@
+-{% extends "base.html" %}{% block content %}
+-<h1>Reports</h1>
+-<form class="row">
+-  <input type="date" name="start" value="{{ start }}"><input type="date" name="end" value="{{ end }}"><button>Run</button>
+-</form>
+-<h2>Waste by product (top 20 by loss)</h2>
+-<div class="scroll"><table>
+-  <tr><th>Category</th><th>Product</th><th>Disposed</th><th>Loss</th><th>Units moved</th><th>Waste %</th></tr>
+-  {% for w in waste %}
+-  <tr><td>{{ w.category_name }}</td><td>{{ w.product_name }}</td><td>{{ w.units_disposed }}</td>
+-      <td>₱{{ "{:,.2f}".format(w.loss_value) }}</td><td>{{ w.units_moved }}</td><td>{{ w.waste_rate_pct }}</td></tr>
+-  {% endfor %}
+-</table></div>
+-<h2>Products most often at risk</h2>
+-<div class="scroll"><table>
+-  <tr><th>Product</th><th>Alerts</th></tr>
+-  {% for f in frequent %}<tr><td>{{ f.product_name }}</td><td>{{ f.alert_count }}</td></tr>{% endfor %}
+-</table></div>
+-{% endblock %}
+diff --git a/templates/transactions.html b/templates/transactions.html
+deleted file mode 100644
+index 8e737b4..0000000
+--- a/templates/transactions.html
++++ /dev/null
+@@ -1,30 +0,0 @@
+-{% extends "base.html" %}{% block content %}
+-<h1>Transactions</h1>
+-<form class="row">
+-  <select name="product">
+-    <option value="">All products</option>
+-    {% for p in products %}<option value="{{ p.product_id }}" {{ 'selected' if p.product_id == pid }}>{{ p.product_name }}</option>{% endfor %}
+-  </select>
+-  <select name="type">
+-    <option value="">All types</option>
+-    {% for t in ["STOCK_IN", "SOLD", "MARKDOWN", "DISPOSAL"] %}<option {{ 'selected' if t == ttype }}>{{ t }}</option>{% endfor %}
+-  </select>
+-  <button>Filter</button>
+-  <span>{{ "{:,}".format(total) }} transactions</span>
+-</form>
+-<div class="scroll"><table>
+-  <tr><th>ID</th><th>Date</th><th>Product</th><th>Batch</th><th>Type</th><th>Qty</th><th>By</th></tr>
+-  {% for t in rows %}
+-  <tr>
+-    <td>{{ t.txn_id }}</td><td>{{ t.txn_date.strftime("%Y-%m-%d %H:%M") }}</td><td>{{ t.product_name }}</td>
+-    <td>{{ t.batch_id }}</td><td>{{ t.txn_type }}</td><td>{{ t.quantity }}</td><td>{{ t.performed_by or '-' }}</td>
+-  </tr>
+-  {% else %}<tr><td colspan="7">No transactions found.</td></tr>{% endfor %}
+-</table></div>
+-<div class="row between">
+-  {% set qs = "product=" ~ (pid or "") ~ "&type=" ~ ttype %}
+-  <span>{% if page > 1 %}<a href="/transactions?{{ qs }}&page={{ page - 1 }}">&larr; Previous</a>{% endif %}</span>
+-  <span>Page {{ page }} of {{ "{:,}".format(pages) }}</span>
+-  <span>{% if page < pages %}<a href="/transactions?{{ qs }}&page={{ page + 1 }}">Next &rarr;</a>{% endif %}</span>
+-</div>
+-{% endblock %}
+diff --git a/transactions.php b/transactions.php
+index 8e2204b..d5ddefb 100644
+--- a/transactions.php
++++ b/transactions.php
+@@ -7,8 +7,9 @@ $type = ($_GET['type'] ?? '') ?: null;
+ $page = max((int) ($_GET['page'] ?? 1), 1);
+ $total = (int) db('SELECT expiryguard.fn_transaction_count(?, ?) AS n', [$pid, $type])[0]['n'];
+ $pages = max((int) ceil($total / PAGE_SIZE), 1);
++$page = min($page, $pages);
+ $rows = db('SELECT * FROM expiryguard.fn_transactions(?, ?, ?, ?)', [$pid, $type, PAGE_SIZE, ($page - 1) * PAGE_SIZE]);
+-$products = db('SELECT product_id, product_name FROM expiryguard.fn_search_products()');
++$products = product_options();
+ $qs = 'product=' . $pid . '&type=' . urlencode((string) $type);
+ require __DIR__ . '/includes/header.php';
+ ?>
+@@ -23,20 +24,19 @@ require __DIR__ . '/includes/header.php';
+     <?php foreach (['STOCK_IN', 'SOLD', 'MARKDOWN', 'DISPOSAL'] as $t): ?><option <?= $t === $type ? 'selected' : '' ?>><?= $t ?></option><?php endforeach; ?>
+   </select>
+   <button class="btn btn-green">Filter</button>
+-  <span><?= number_format($total) ?> transactions</span>
++  <a href="/transactions.php" class="btn btn-outline-secondary">Reset</a>
++  <span class="small text-muted"><?= number_format($total) ?> transactions</span>
+ </form>
+ <div class="table-responsive bg-white border rounded mb-4"><table class="table table-hover align-middle mb-0">
+-  <tr><th>ID</th><th>Date</th><th>Product</th><th>Batch</th><th>Type</th><th>Qty</th><th>By</th></tr>
++  <thead><tr><th>ID</th><th>Date</th><th>Product</th><th>Batch</th><th>Type</th><th>Qty</th><th>By</th></tr></thead>
++  <tbody>
+   <?php foreach ($rows as $t): ?>
+   <tr>
+-    <td><?= h($t['txn_id']) ?></td><td><?= h(substr($t['txn_date'], 0, 16)) ?></td><td><?= h($t['product_name']) ?></td>
+-    <td><?= h($t['batch_id']) ?></td><td><?= h($t['txn_type']) ?></td><td><?= h($t['quantity']) ?></td><td><?= h($t['performed_by'] ?: '-') ?></td>
++    <td><?= h($t['txn_id']) ?></td><td><?= h(substr($t['txn_date'], 0, 16)) ?></td><td class="wrap"><?= h($t['product_name']) ?></td>
++    <td><?= h($t['batch_id']) ?></td><td><span class="badge <?= badge($t['txn_type']) ?>"><?= h($t['txn_type']) ?></span></td><td><?= h($t['quantity']) ?></td><td><?= h($t['performed_by'] ?: '-') ?></td>
+   </tr>
+   <?php endforeach; if (!$rows): ?><tr><td colspan="7">No transactions found.</td></tr><?php endif; ?>
++  </tbody>
+ </table></div>
+-<div class="d-flex justify-content-between align-items-center mb-2">
+-  <span><?php if ($page > 1): ?><a href="?<?= $qs ?>&page=<?= $page - 1 ?>">&larr; Previous</a><?php endif; ?></span>
+-  <span>Page <?= number_format($page) ?> of <?= number_format($pages) ?></span>
+-  <span><?php if ($page < $pages): ?><a href="?<?= $qs ?>&page=<?= $page + 1 ?>">Next &rarr;</a><?php endif; ?></span>
+-</div>
++<?= render_pager($page, $pages, $qs) ?>
+ <?php require __DIR__ . '/includes/footer.php'; ?>
