@@ -1,5 +1,14 @@
 <?php
 /** ExpiryGuard shared helpers. All data access goes through database functions and procedures. */
+if (is_file($envFile = __DIR__ . '/../.env')) {
+    foreach (file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $line) {
+        $line = trim($line);
+        if ($line === '' || $line[0] === '#' || !str_contains($line, '=')) continue;
+        [$k, $v] = array_map('trim', explode('=', $line, 2));
+        $v = trim($v, "\"'");
+        if ($k !== '' && getenv($k) === false) putenv("$k=$v");
+    }
+}
 if (session_status() === PHP_SESSION_NONE) {
     ini_set('session.use_strict_mode', '1');
     session_set_cookie_params([
@@ -20,7 +29,9 @@ const PAGE_SIZE = 25;
 set_exception_handler(function (Throwable $e) {
     $isDbConn = $e instanceof PDOException && (
         empty($e->errorInfo[2]) ||
-        str_starts_with((string) $e->getCode(), '08')
+        str_starts_with((string) $e->getCode(), '08') ||
+        str_starts_with((string) ($e->errorInfo[0] ?? ''), '08') ||
+        $e->getCode() === 7
     );
     if ($isDbConn) {
         http_response_code(503);
@@ -33,8 +44,22 @@ set_exception_handler(function (Throwable $e) {
 
 function db_dsn(): string
 {
-    return sprintf('pgsql:host=%s;port=%s;dbname=%s;target_session_attrs=read-write;connect_timeout=3',
-        getenv('DB_HOSTS') ?: 'localhost', getenv('DB_PORTS') ?: '5432', getenv('DB_NAME') ?: 'expiryguard_db');
+    $hosts = array_map('trim', explode(',', getenv('DB_HOSTS') ?: 'localhost'));
+    $ports = array_map('trim', explode(',', getenv('DB_PORTS') ?: '5432'));
+    $pairs = [];
+    foreach ($hosts as $i => $h) {
+        if ($h !== '') $pairs[] = [$h, $ports[$i] ?? $ports[0] ?? '5432'];
+    }
+    $pref = $_SESSION['preferred_host'] ?? '';
+    if ($pref !== '' && count($pairs) > 1) {
+        usort($pairs, fn($a, $b) => ($b[0] === $pref) <=> ($a[0] === $pref));
+    }
+    $timeout = max(1, (int) (getenv('DB_CONNECT_TIMEOUT') ?: 1));
+    return sprintf('pgsql:host=%s;port=%s;dbname=%s;target_session_attrs=read-write;connect_timeout=%d',
+        implode(',', array_column($pairs, 0)),
+        implode(',', array_column($pairs, 1)),
+        getenv('DB_NAME') ?: 'expiryguard_db',
+        $timeout);
 }
 
 function db_connect(string $role, string $pass): PDO
@@ -45,13 +70,19 @@ function db_connect(string $role, string $pass): PDO
     ]);
 }
 
-/** Run one statement as the logged-in user's database role. DB_HOSTS / DB_PORTS accept lists for failover. */
+/** Run one statement as the logged-in user's database role, reusing one connection per request. */
 function db(string $sql, array $args = []): array
 {
+    static $pdo = null, $connectedRole = null;
     $role = $_SESSION['db_user'] ?? '';
     $pass = $_SESSION['db_pass'] ?? '';
     if ($role === '' || $pass === '') redirect('/login.php');
-    $pdo = db_connect($role, $pass);
+    if ($pdo === null || $connectedRole !== $role) {
+        $pdo = db_connect($role, $pass);
+        $connectedRole = $role;
+        $addr = $pdo->query('SELECT host(inet_server_addr())')->fetchColumn();
+        if (is_string($addr) && $addr !== '') $_SESSION['preferred_host'] = $addr;
+    }
     $st = $pdo->prepare($sql);
     $st->execute($args);
     return $st->columnCount() ? $st->fetchAll() : [];
