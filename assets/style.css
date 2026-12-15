@@ -1,0 +1,51 @@
+/* ExpiryGuard theme: Green, White and Gold. Change the variables below to switch to another palette. */
+:root {
+  --eg-green: #1b5e3b;  --eg-green-dark: #134429;  --eg-green-tint: #e8f3ec;
+  --eg-gold: #c9a227;   --eg-gold-dark: #a8871c;
+  --eg-white: #ffffff;  --eg-page: #fbfaf5;        --eg-text: #1f2933;  --eg-line: #e6e2d3;
+
+  --fs-xs: .75rem;  --fs-sm: .875rem;  --fs-base: 1rem;  --fs-lg: 1.125rem;
+  --fs-h2: 1.25rem; --fs-h1: 1.75rem;  --fs-stat: 1.75rem; --fs-brand: 2rem;
+}
+
+/* Font sizes: one size for every kind of text */
+body                      { font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif; font-size: var(--fs-base);
+                            background: var(--eg-page); color: var(--eg-text); }
+h1                        { font-size: var(--fs-h1); font-weight: 700; color: var(--eg-green-dark); margin-bottom: 1rem; }
+h2                        { font-size: var(--fs-h2); font-weight: 600; color: var(--eg-green-dark); margin: 0; }
+p, label, .nav-link       { font-size: var(--fs-base); }
+.navbar-brand             { font-size: var(--fs-lg); }
+.brand                    { font-size: var(--fs-brand); }
+.stat                     { font-size: var(--fs-stat); font-weight: 700; line-height: 1.2; }
+.table                    { font-size: var(--fs-sm); }
+.table th                 { font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .4px;
+                            background: var(--eg-green-tint); color: var(--eg-green-dark); }
+.form-control, .form-select, .btn, .alert { font-size: var(--fs-sm); }
+.btn-sm, .badge, small, .small            { font-size: var(--fs-xs); }
+
+/* Colours */
+a                         { color: var(--eg-green); }
+.gold                     { color: var(--eg-gold); }
+.brand span               { color: var(--eg-gold); }
+.navbar-eg                { background: var(--eg-green); border-bottom: 4px solid var(--eg-gold);
+                            --bs-navbar-color: rgba(255,255,255,.85); --bs-navbar-hover-color: var(--eg-gold);
+                            --bs-navbar-active-color: var(--eg-gold); }
+.navbar-eg .nav-link.active { font-weight: 600; }
+.card                     { border-color: var(--eg-line); border-radius: .75rem; box-shadow: 0 1px 3px rgba(0,0,0,.05); }
+.table-responsive         { border-color: var(--eg-line) !important; box-shadow: 0 1px 3px rgba(0,0,0,.05); }
+.border-green             { border-color: var(--eg-green) !important; }
+.border-gold              { border-color: var(--eg-gold) !important; }
+.text-bg-green            { background: var(--eg-green); color: #fff; }
+.text-bg-gold             { background: var(--eg-gold); color: var(--eg-text); }
+.btn-green                { --bs-btn-color: #fff; --bs-btn-bg: var(--eg-green); --bs-btn-border-color: var(--eg-green);
+                            --bs-btn-hover-color: #fff; --bs-btn-hover-bg: var(--eg-green-dark); --bs-btn-hover-border-color: var(--eg-green-dark);
+                            --bs-btn-active-color: #fff; --bs-btn-active-bg: var(--eg-green-dark); --bs-btn-active-border-color: var(--eg-green-dark); }
+.btn-gold                 { --bs-btn-color: var(--eg-text); --bs-btn-bg: var(--eg-gold); --bs-btn-border-color: var(--eg-gold);
+                            --bs-btn-hover-color: var(--eg-text); --bs-btn-hover-bg: var(--eg-gold-dark); --bs-btn-hover-border-color: var(--eg-gold-dark);
+                            --bs-btn-active-color: var(--eg-text); --bs-btn-active-bg: var(--eg-gold-dark); --bs-btn-active-border-color: var(--eg-gold-dark); }
+.form-control:focus, .form-select:focus { border-color: var(--eg-gold); box-shadow: 0 0 0 .2rem rgba(201,162,39,.25); }
+.alert-success            { --bs-alert-bg: var(--eg-green-tint); --bs-alert-color: var(--eg-green-dark); --bs-alert-border-color: #b9d8c5; }
+
+/* Layout */
+.table th, .table td      { white-space: nowrap; }
+.table td:nth-child(2)    { white-space: normal; }

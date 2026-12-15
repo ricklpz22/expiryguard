@@ -22,5 +22,5 @@ docker run -d --name pg-standby --network pgnet -p 5434:5432 -v standby_data:/va
 standby → `SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn();`
 **Prove sync:** CALL a procedure on 5433, SELECT it on 5434. Writes on the standby fail (read-only).
 **Failover:** `docker stop pg-primary` → `docker exec pg-standby psql -U postgres -c "SELECT pg_promote();"`
-**App reconnect:** use `host=localhost:5433,localhost:5434 target_session_attrs=read-write` (libpq/psycopg2) – the app
+**App reconnect:** use `host=localhost:5433,localhost:5434 target_session_attrs=read-write` (PHP PDO / libpq) – the app
 automatically connects to whichever server is the writable primary. Roles and data replicate, so logins still work.
