@@ -49,7 +49,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
            (CASE MAX(CASE b.risk_level WHEN 'HIGH' THEN 3 WHEN 'MODERATE' THEN 2 ELSE 1 END) FILTER (WHERE b.qty_on_hand > 0)
               WHEN 3 THEN 'HIGH' WHEN 2 THEN 'MODERATE' WHEN 1 THEN 'LOW' ELSE 'NONE' END)::text AS highest_risk
     FROM products p JOIN categories c ON c.category_id = p.category_id
-    LEFT JOIN stock_batches b ON b.product_id = p.product_id
+    LEFT JOIN stock_batches b ON b.product_id = p.product_id AND b.qty_on_hand > 0
     WHERE p.is_active AND (p_term IS NULL OR p.product_name ILIKE '%'||p_term||'%' OR p.sku ILIKE p_term||'%')
       AND (p_category_id IS NULL OR p.category_id = p_category_id)
     GROUP BY p.product_id, c.category_name) x
@@ -57,7 +57,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
   ORDER BY x.product_name $$;
 
 -- FEFO list: nearest-expiry first. Optional product filter / "expiring within N days"
-CREATE FUNCTION fn_fefo_list(p_product_id int DEFAULT NULL, p_within_days int DEFAULT NULL, p_limit int DEFAULT 50)
+CREATE FUNCTION fn_fefo_list(p_product_id int DEFAULT NULL, p_within_days int DEFAULT NULL, p_limit int DEFAULT 50, p_offset int DEFAULT 0)
 RETURNS TABLE(batch_id int, product_id int, product_name text, qty_on_hand int, expiry_date date,
               days_left int, risk_score int, risk_level text, status text)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
@@ -67,7 +67,16 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
   WHERE b.qty_on_hand > 0 AND b.status <> 'DEPLETED'
     AND (p_product_id IS NULL OR b.product_id = p_product_id)
     AND (p_within_days IS NULL OR b.expiry_date <= current_date + p_within_days)
-  ORDER BY b.expiry_date, b.batch_id LIMIT p_limit $$;
+  ORDER BY b.expiry_date, b.batch_id LIMIT p_limit OFFSET p_offset $$;
+
+CREATE FUNCTION fn_fefo_count(p_product_id int DEFAULT NULL, p_within_days int DEFAULT NULL)
+RETURNS bigint
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = expiryguard, public AS $$
+  SELECT count(*)
+  FROM stock_batches b
+  WHERE b.qty_on_hand > 0 AND b.status <> 'DEPLETED'
+    AND (p_product_id IS NULL OR b.product_id = p_product_id)
+    AND (p_within_days IS NULL OR b.expiry_date <= current_date + p_within_days) $$;
 
 CREATE FUNCTION fn_dashboard_summary()
 RETURNS TABLE(total_products bigint, active_batches bigint, high_risk bigint, moderate_risk bigint,

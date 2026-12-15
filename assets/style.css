@@ -48,4 +48,4 @@ a                         { color: var(--eg-green); }
 
 /* Layout */
 .table th, .table td      { white-space: nowrap; }
-.table td:nth-child(2)    { white-space: normal; }
+.table td.wrap            { white-space: normal; }

@@ -30,6 +30,9 @@ BEGIN
   IF v.qty_on_hand > 0 THEN
     SELECT * INTO r FROM fn_calc_risk(v.expiry_date, fn_cover_days(v.product_id));
     UPDATE stock_batches SET risk_score = r.risk_score, risk_level = r.risk_level WHERE batch_id = v.batch_id;
+  ELSE
+    UPDATE expiry_alerts SET acknowledged = true, acknowledged_by = NEW.performed_by
+    WHERE batch_id = v.batch_id AND NOT acknowledged;
   END IF;
   RETURN NULL;
 END $$;

@@ -10,8 +10,9 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA expiryguard FROM PUBLIC, eg_viewer, eg_sta
 REVOKE ALL ON ALL ROUTINES  IN SCHEMA expiryguard FROM PUBLIC;       -- functions default to PUBLIC execute!
 GRANT USAGE ON SCHEMA expiryguard TO eg_viewer, eg_staff, eg_admin;
 
-GRANT EXECUTE ON ROUTINE expiryguard.fn_dashboard_summary, expiryguard.fn_fefo_list, expiryguard.fn_alerts,
-  expiryguard.fn_search_products, expiryguard.fn_frequently_at_risk, expiryguard.fn_waste_report TO eg_viewer;
+GRANT EXECUTE ON ROUTINE expiryguard.fn_dashboard_summary, expiryguard.fn_fefo_list, expiryguard.fn_fefo_count,
+  expiryguard.fn_alerts, expiryguard.fn_search_products, expiryguard.fn_frequently_at_risk,
+  expiryguard.fn_waste_report TO eg_viewer;
 GRANT EXECUTE ON ROUTINE expiryguard.sp_receive_batch, expiryguard.sp_record_stock_out,
   expiryguard.sp_acknowledge_alert TO eg_staff;
 GRANT EXECUTE ON ROUTINE expiryguard.sp_add_product, expiryguard.sp_update_product, expiryguard.sp_delete_product,

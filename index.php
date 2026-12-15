@@ -3,6 +3,7 @@ require __DIR__ . '/includes/db.php';
 access('dashboard');
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    verify_csrf();
     if (isset($_POST['refresh'])) act('CALL expiryguard.sp_refresh_risk()', [], 'Risk scores refreshed');
     if (isset($_POST['ack'])) act('CALL expiryguard.sp_acknowledge_alert(?, ?)', [$_POST['ack'], $_SESSION['uid']], 'Alert acknowledged');
     redirect('/index.php');
@@ -24,18 +25,30 @@ require __DIR__ . '/includes/header.php';
   </div>
   <?php endforeach; ?>
 </div>
-<div class="d-flex justify-content-between align-items-center mb-2">
-  <h2>Open alerts</h2>
-  <?php if (is_owner()): ?><form method="post"><button class="btn btn-green" name="refresh" value="1">Refresh risk scores</button></form><?php endif; ?>
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+  <div class="d-flex align-items-baseline gap-2">
+    <h2>Open alerts</h2>
+    <?php if ($s['open_alerts'] > 0): ?>
+      <span class="small text-muted">Showing <?= count($alerts) ?> of <?= number_format((int) $s['open_alerts']) ?></span>
+    <?php endif; ?>
+  </div>
+  <div class="d-flex gap-2">
+    <?php if (in_array('batches', sections())): ?>
+      <a href="/batches.php?days=7" class="btn btn-outline-secondary btn-sm">Expiring &le; 7d</a>
+    <?php endif; ?>
+    <?php if (is_owner()): ?><form method="post"><?= csrf_field() ?><button class="btn btn-green btn-sm" name="refresh" value="1">Refresh risk scores</button></form><?php endif; ?>
+  </div>
 </div>
 <div class="table-responsive bg-white border rounded mb-4"><table class="table table-hover align-middle mb-0">
-  <tr><th>Type</th><th>Details</th><th></th></tr>
+  <thead><tr><th>Type</th><th>Details</th><th></th></tr></thead>
+  <tbody>
   <?php foreach ($alerts as $a): ?>
   <tr>
     <td><span class="badge <?= badge($a['alert_type'] === 'EXPIRED' ? 'HIGH' : 'MODERATE') ?>"><?= h($a['alert_type']) ?></span></td>
-    <td><?= h($a['message']) ?></td>
-    <td><?php if (can_edit()): ?><form method="post"><button class="btn btn-green btn-sm" name="ack" value="<?= h($a['alert_id']) ?>">Acknowledge</button></form><?php endif; ?></td>
+    <td class="wrap"><?= h($a['message']) ?></td>
+    <td><?php if (can_edit()): ?><form method="post"><?= csrf_field() ?><button class="btn btn-green btn-sm" name="ack" value="<?= h($a['alert_id']) ?>">Acknowledge</button></form><?php endif; ?></td>
   </tr>
   <?php endforeach; if (!$alerts): ?><tr><td colspan="3">No open alerts.</td></tr><?php endif; ?>
+  </tbody>
 </table></div>
 <?php require __DIR__ . '/includes/footer.php'; ?>

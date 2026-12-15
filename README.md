@@ -11,12 +11,12 @@ before `extension=pdo_pgsql` and `extension=pgsql`). Check with `php -m | findst
 ```bash
 createdb -U postgres expiryguard_db
 cd database
-for f in 01_schema 02_functions 03_triggers 04_procedures 05_load_data 06_indexes 07_roles 09_app_support 10_transactions 11_permissions; do
+for f in 01_schema 02_functions 03_triggers 04_procedures 05_load_data 06_indexes 07_roles 09_app_support 10_transactions 11_permissions 13_improvements; do
   psql -U postgres -d expiryguard_db -f $f.sql; done      # 05 loads 1,000,000+ rows (1-3 min)
 cd ..
 php -S localhost:8000                                       # http://localhost:8000
 ```
-Loaded the database before the product filters were added? Also run `psql -U postgres -d expiryguard_db -f 12_product_filters.sql` (safe to repeat).
+Loaded the database before the latest updates? Run `12_product_filters.sql` and `13_improvements.sql` (both safe to repeat).
 
 Logins: `owner01` / `Owner#2026` (full access), `staff01` / `Staff#2026` (receive stock, record stock-outs, alerts),
 `manager01` / `Manager#2026` (read-only, sees only the sections the owner grants under **Permissions**; every change is listed under **Audit**).

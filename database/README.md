@@ -4,7 +4,7 @@ createdb -U postgres expiryguard_db
 for f in 01_schema 02_functions 03_triggers 04_procedures 05_load_data 06_indexes 07_roles; do
   psql -U postgres -d expiryguard_db -f $f.sql; done      # then 08_demo_tests.sql
 ```
-Data load takes ~1–3 min. Logins: app_owner / app_staff / app_viewer (change passwords!).
+Data load takes ~1–3 min. Logins: `app_owner` / `app_staff` / `app_manager` (change passwords!).
 
 ## High Availability (Docker, streaming replication)
 ```bash
@@ -22,5 +22,5 @@ docker run -d --name pg-standby --network pgnet -p 5434:5432 -v standby_data:/va
 standby → `SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn();`
 **Prove sync:** CALL a procedure on 5433, SELECT it on 5434. Writes on the standby fail (read-only).
 **Failover:** `docker stop pg-primary` → `docker exec pg-standby psql -U postgres -c "SELECT pg_promote();"`
-**App reconnect:** use `host=localhost:5433,localhost:5434 target_session_attrs=read-write` (PHP PDO / libpq) – the app
+**App reconnect:** use `DB_HOSTS=localhost,localhost` and `DB_PORTS=5433,5434` (PHP PDO `host=localhost,localhost;port=5433,5434;target_session_attrs=read-write`) – the app
 automatically connects to whichever server is the writable primary. Roles and data replicate, so logins still work.

@@ -27,7 +27,9 @@
           <?php endforeach; ?>
         <?php endif; ?>
       </ul>
-      <form method="post" action="/logout.php" class="d-flex">
+      <form method="post" action="/logout.php" class="d-flex align-items-center gap-2">
+        <?= csrf_field() ?>
+        <span class="badge text-bg-light"><?= h(role_label()) ?></span>
         <button class="btn btn-gold btn-sm">Logout (<?= h($_SESSION['username']) ?>)</button>
       </form>
     </div>
