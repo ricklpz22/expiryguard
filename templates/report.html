@@ -1,0 +1,19 @@
+{% extends "base.html" %}{% block content %}
+<h1>Reports</h1>
+<form class="row">
+  <input type="date" name="start" value="{{ start }}"><input type="date" name="end" value="{{ end }}"><button>Run</button>
+</form>
+<h2>Waste by product (top 20 by loss)</h2>
+<div class="scroll"><table>
+  <tr><th>Category</th><th>Product</th><th>Disposed</th><th>Loss</th><th>Units moved</th><th>Waste %</th></tr>
+  {% for w in waste %}
+  <tr><td>{{ w.category_name }}</td><td>{{ w.product_name }}</td><td>{{ w.units_disposed }}</td>
+      <td>₱{{ "{:,.2f}".format(w.loss_value) }}</td><td>{{ w.units_moved }}</td><td>{{ w.waste_rate_pct }}</td></tr>
+  {% endfor %}
+</table></div>
+<h2>Products most often at risk</h2>
+<div class="scroll"><table>
+  <tr><th>Product</th><th>Alerts</th></tr>
+  {% for f in frequent %}<tr><td>{{ f.product_name }}</td><td>{{ f.alert_count }}</td></tr>{% endfor %}
+</table></div>
+{% endblock %}

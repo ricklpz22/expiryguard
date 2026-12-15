@@ -1,0 +1,30 @@
+{% extends "base.html" %}{% block content %}
+<h1>Transactions</h1>
+<form class="row">
+  <select name="product">
+    <option value="">All products</option>
+    {% for p in products %}<option value="{{ p.product_id }}" {{ 'selected' if p.product_id == pid }}>{{ p.product_name }}</option>{% endfor %}
+  </select>
+  <select name="type">
+    <option value="">All types</option>
+    {% for t in ["STOCK_IN", "SOLD", "MARKDOWN", "DISPOSAL"] %}<option {{ 'selected' if t == ttype }}>{{ t }}</option>{% endfor %}
+  </select>
+  <button>Filter</button>
+  <span>{{ "{:,}".format(total) }} transactions</span>
+</form>
+<div class="scroll"><table>
+  <tr><th>ID</th><th>Date</th><th>Product</th><th>Batch</th><th>Type</th><th>Qty</th><th>By</th></tr>
+  {% for t in rows %}
+  <tr>
+    <td>{{ t.txn_id }}</td><td>{{ t.txn_date.strftime("%Y-%m-%d %H:%M") }}</td><td>{{ t.product_name }}</td>
+    <td>{{ t.batch_id }}</td><td>{{ t.txn_type }}</td><td>{{ t.quantity }}</td><td>{{ t.performed_by or '-' }}</td>
+  </tr>
+  {% else %}<tr><td colspan="7">No transactions found.</td></tr>{% endfor %}
+</table></div>
+<div class="row between">
+  {% set qs = "product=" ~ (pid or "") ~ "&type=" ~ ttype %}
+  <span>{% if page > 1 %}<a href="/transactions?{{ qs }}&page={{ page - 1 }}">&larr; Previous</a>{% endif %}</span>
+  <span>Page {{ page }} of {{ "{:,}".format(pages) }}</span>
+  <span>{% if page < pages %}<a href="/transactions?{{ qs }}&page={{ page + 1 }}">Next &rarr;</a>{% endif %}</span>
+</div>
+{% endblock %}

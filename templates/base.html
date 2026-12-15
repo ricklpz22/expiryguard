@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ExpiryGuard</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+{% if session.uid %}
+<nav>
+  <b>ExpiryGuard</b>
+  {% for name, path in [("dashboard", "/"), ("products", "/products"), ("batches", "/batches"), ("transactions", "/transactions"), ("reports", "/report")] if name in allowed %}
+  <a href="{{ path }}">{{ name | capitalize }}</a>
+  {% endfor %}
+  {% if is_owner %}<a href="/permissions">Permissions</a><a href="/audit">Audit</a>{% endif %}
+  <a href="/logout" class="right">Logout ({{ session.username }})</a>
+</nav>
+{% endif %}
+<main>
+  {% for category, message in get_flashed_messages(with_categories=true) %}
+  <p class="flash {{ category }}">{{ message }}</p>
+  {% endfor %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>
